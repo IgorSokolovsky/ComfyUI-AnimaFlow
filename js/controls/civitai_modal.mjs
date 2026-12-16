@@ -414,17 +414,18 @@ export function serializeList(list) {
 // without a stub DOM, matching this file's own top-of-file convention.
 // ---------------------------------------------------------------------------
 
-/** The three kinds this pack can install, in the order the Installed tab
- * shows them (`src/model_browser/kinds.py`'s own whitelist -- these are the
- * only three, and this file must never invent a fourth). A plain, swappable,
+/** The four kinds this pack can install, in the order the Installed tab
+ * shows them (`src/model_browser/kinds.py`'s own whitelist is the authority
+ * -- this file must never invent a kind kinds.py doesn't know; new kinds are
+ * appended so existing sections keep their place). A plain, swappable,
  * TOP-LEVEL constant, matching `MODEL_TYPE_OPTIONS`'s own "one place, never
  * inlined into the rendering code" convention above. */
-export const INSTALLED_KIND_ORDER = ["loras", "checkpoints", "unet"];
+export const INSTALLED_KIND_ORDER = ["loras", "checkpoints", "unet", "text_encoders"];
 
 /** Each kind's own section heading (the mockup's "LORAS"/"CHECKPOINTS"/
  * "UNET" -- rendered in whatever case; `.wtn-cm-inst-heading`'s own CSS
  * upper-cases it, so this holds the plain display form). */
-export const INSTALLED_KIND_LABELS = { loras: "LoRAs", checkpoints: "Checkpoints", unet: "UNet" };
+export const INSTALLED_KIND_LABELS = { loras: "LoRAs", checkpoints: "Checkpoints", unet: "UNet", text_encoders: "Text Encoders" };
 
 /**
  * `models`, sorted for display -- `"name"` (case-insensitive, A→Z, the
@@ -1287,7 +1288,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   // own doc comment): there is no render in between invalidate and refetch
   // that this object could ever observe, because nothing writes to it until
   // the refetch itself resolves.
-  const installedModels = { loras: undefined, checkpoints: undefined, unet: undefined };
+  const installedModels = Object.fromEntries(INSTALLED_KIND_ORDER.map((kind) => [kind, undefined]));
   // A SEPARATE generation counter from the Search grid's own
   // `renderGeneration` (below) -- switching tabs must never abandon a
   // Search-tab thumbnail's in-flight retry chain, and vice versa; each tab

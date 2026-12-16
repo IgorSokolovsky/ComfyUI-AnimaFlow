@@ -2063,8 +2063,9 @@ await asyncTest("openCivitaiModal: the Checkpoint/UNet choice is per-download, n
 // first, then the DOM integration tests the task brief itself enumerates.
 // =========================================================================
 
-test("INSTALLED_KIND_ORDER: exactly the three kinds this pack can install, in the mockup's own order", () => {
-  assert.deepEqual(INSTALLED_KIND_ORDER, ["loras", "checkpoints", "unet"]);
+test("INSTALLED_KIND_ORDER: exactly the four kinds this pack can install, new kinds appended last", () => {
+  assert.deepEqual(INSTALLED_KIND_ORDER, ["loras", "checkpoints", "unet", "text_encoders"]);
+  assert.equal(INSTALLED_KIND_LABELS.text_encoders, "Text Encoders");
 });
 
 test("INSTALLED_KIND_LABELS: a display label for every kind in INSTALLED_KIND_ORDER", () => {
@@ -2072,6 +2073,15 @@ test("INSTALLED_KIND_LABELS: a display label for every kind in INSTALLED_KIND_OR
     assert.equal(typeof INSTALLED_KIND_LABELS[kind], "string");
     assert.ok(INSTALLED_KIND_LABELS[kind].length > 0);
   }
+});
+
+test("installedSections: text_encoders gets a labelled section carrying its own models", () => {
+  const sections = installedSections({ text_encoders: [{ name: "qwen.safetensors" }] }, INSTALLED_KIND_ORDER, "name");
+  const te = sections.find((s) => s.kind === "text_encoders");
+  assert.ok(te, "a text_encoders section exists");
+  assert.equal(te.label, "Text Encoders");
+  assert.equal(te.loaded, true);
+  assert.equal(te.count, 1);
 });
 
 test("sortInstalledModels: 'name' sorts case-insensitively A->Z, never mutating the input", () => {
@@ -2119,8 +2129,8 @@ test("installedSections: a kind whose fetch hasn't resolved yet is 'loaded: fals
 });
 
 test("installedSections: sections always render in INSTALLED_KIND_ORDER, regardless of enabledKinds' own order", () => {
-  const sections = installedSections({ loras: [], checkpoints: [], unet: [] }, ["unet", "loras", "checkpoints"], "name");
-  assert.deepEqual(sections.map((s) => s.kind), ["loras", "checkpoints", "unet"]);
+  const sections = installedSections({ loras: [], checkpoints: [], unet: [], text_encoders: [] }, ["text_encoders", "unet", "loras", "checkpoints"], "name");
+  assert.deepEqual(sections.map((s) => s.kind), ["loras", "checkpoints", "unet", "text_encoders"]);
 });
 
 test("installedSections: garbage modelsByKind/enabledKinds degrades to [], never throws", () => {
@@ -2141,6 +2151,7 @@ function resetInstalledListCache() {
   invalidateList("loras");
   invalidateList("checkpoints");
   invalidateList("unet");
+  invalidateList("text_encoders");
 }
 
 function stubFetchForInstalled({ listByKind = {}, onDelete } = {}) {
@@ -2235,7 +2246,7 @@ await asyncTest("openCivitaiModal: switching to Installed swaps BOTH the rail an
     assert.ok(!searchTabBtnOf(handle.scrim).classList.contains("wtn-cm-tab-active"));
 
     const headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
-    assert.deepEqual(headings, ["LoRAs (1)", "Checkpoints (0)", "UNet (0)"], "one heading per kind, in order, each with its own count");
+    assert.deepEqual(headings, ["LoRAs (1)", "Checkpoints (0)", "UNet (0)", "Text Encoders (0)"], "one heading per kind, in order, each with its own count");
 
     searchTabBtnOf(handle.scrim).dispatch("click", { stopPropagation() {} });
     assert.equal(rails[0].style.display, "", "Search's own rail is restored");
@@ -2256,7 +2267,7 @@ await asyncTest("openCivitaiModal: a kind with zero files still shows its headin
   _resetDownloadStateForTests();
   _resetModalForTests();
   resetInstalledListCache();
-  stubFetchForInstalled({ listByKind: { loras: [], checkpoints: [], unet: [] } });
+  stubFetchForInstalled({ listByKind: { loras: [], checkpoints: [], unet: [], text_encoders: [] } });
   try {
     const doc = makeDocStub();
     const handle = openCivitaiModal({ doc });
@@ -2265,9 +2276,9 @@ await asyncTest("openCivitaiModal: a kind with zero files still shows its headin
     await settle();
 
     const headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
-    assert.deepEqual(headings, ["LoRAs (0)", "Checkpoints (0)", "UNet (0)"]);
+    assert.deepEqual(headings, ["LoRAs (0)", "Checkpoints (0)", "UNet (0)", "Text Encoders (0)"]);
     const emptyLines = findAll(handle.scrim, "wtn-cm-empty").filter((e) => e.textContent === "No files.");
-    assert.equal(emptyLines.length, 3, "every empty kind gets its own quiet empty line");
+    assert.equal(emptyLines.length, 4, "every empty kind gets its own quiet empty line");
 
     handle.close();
   } finally {
@@ -2287,6 +2298,7 @@ await asyncTest("openCivitaiModal: the Kind checkboxes filter which sections ren
       loras: [{ name: "a.safetensors", size: 10, has_preview: false }],
       checkpoints: [{ name: "b.safetensors", size: 10, has_preview: false }],
       unet: [{ name: "c.safetensors", size: 10, has_preview: false }],
+      text_encoders: [{ name: "d.safetensors", size: 10, has_preview: false }],
     },
   });
   try {
@@ -2297,7 +2309,7 @@ await asyncTest("openCivitaiModal: the Kind checkboxes filter which sections ren
     await settle();
 
     let headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
-    assert.deepEqual(headings, ["LoRAs (1)", "Checkpoints (1)", "UNet (1)"]);
+    assert.deepEqual(headings, ["LoRAs (1)", "Checkpoints (1)", "UNet (1)", "Text Encoders (1)"]);
 
     const kindChecks = findAll(handle.scrim, "wtn-cm-kind-check");
     const loraCheck = kindChecks.find((l) => l.children[1] && l.children[1].textContent === "LoRAs");
@@ -2307,12 +2319,12 @@ await asyncTest("openCivitaiModal: the Kind checkboxes filter which sections ren
     loraCheckbox.dispatch("change", { stopPropagation() {} });
 
     headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
-    assert.deepEqual(headings, ["Checkpoints (1)", "UNet (1)"], "unchecking a kind removes its WHOLE section, not just its cards");
+    assert.deepEqual(headings, ["Checkpoints (1)", "UNet (1)", "Text Encoders (1)"], "unchecking a kind removes its WHOLE section, not just its cards");
 
     loraCheckbox.checked = true;
     loraCheckbox.dispatch("change", { stopPropagation() {} });
     headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
-    assert.deepEqual(headings, ["LoRAs (1)", "Checkpoints (1)", "UNet (1)"], "re-checking restores the section");
+    assert.deepEqual(headings, ["LoRAs (1)", "Checkpoints (1)", "UNet (1)", "Text Encoders (1)"], "re-checking restores the section");
 
     handle.close();
   } finally {
@@ -2800,7 +2812,7 @@ await asyncTest("openCivitaiModal: '← back to results' from an Installed card'
     installedSortSel.dispatch("change", { stopPropagation() {} });
 
     let headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
-    assert.deepEqual(headings, ["LoRAs (1)", "UNet (0)"], "Checkpoints' whole section is gone, per the unchecked Kind filter");
+    assert.deepEqual(headings, ["LoRAs (1)", "UNet (0)", "Text Encoders (0)"], "Checkpoints' whole section is gone, per the unchecked Kind filter");
 
     const card = installedCardFor(handle.scrim, "known.safetensors");
     card.dispatch("click", { stopPropagation() {} });
@@ -2818,7 +2830,7 @@ await asyncTest("openCivitaiModal: '← back to results' from an Installed card'
     assert.ok(!searchTabBtnOf(handle.scrim).classList.contains("wtn-cm-tab-active"));
 
     headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
-    assert.deepEqual(headings, ["LoRAs (1)", "UNet (0)"], "the Kind filter (Checkpoints unchecked) is still in effect after the round trip");
+    assert.deepEqual(headings, ["LoRAs (1)", "UNet (0)", "Text Encoders (0)"], "the Kind filter (Checkpoints unchecked) is still in effect after the round trip");
     assert.equal(installedSortSel.value, "size", "the Sort choice is still in effect after the round trip");
 
     handle.close();
