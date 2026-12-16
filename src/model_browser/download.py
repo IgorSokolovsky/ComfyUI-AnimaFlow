@@ -255,26 +255,77 @@ def resolve_destination_path(kind: object, subfolder: Any, filename: Any) -> Opt
     roots = local._model_dirs(folder)
     if not roots:
         return None
-    root = roots[0]
+    # The WRITE destination is deliberately the FIRST root only -- see
+    # `installed_path` for the (different) question of what counts as
+    # already installed.
+    return _candidate_under_root(roots[0], safe_subfolder, safe_name)
 
+
+def _candidate_under_root(root: str, safe_subfolder: str, safe_name: str) -> Optional[str]:
+    """Build `<root>/<safe_subfolder>/<safe_name>` and verify it with the
+    `local._is_path_under` realpath-then-`commonpath` guard against THAT SAME
+    `root`, or `None`. The one place a per-root candidate is built, shared by
+    the write path (`resolve_destination_path`) and the installed check
+    (`installed_path`), so the guard cannot be skipped for any root.
+    `safe_subfolder`/`safe_name` must already have passed `validate_subfolder`
+    /`sanitize_filename`."""
     candidate = os.path.join(root, safe_subfolder, safe_name) if safe_subfolder else os.path.join(root, safe_name)
     if not local._is_path_under(candidate, root):
         return None
     return candidate
 
 
+def installed_path(kind: object, subfolder: Any, filename: Any) -> Optional[str]:
+    """The path of an ALREADY-INSTALLED copy of `(kind, subfolder, filename)`
+    in ANY of the kind's configured directories, or `None`.
+
+    Deliberately a different question from `resolve_destination_path`: where a
+    download WRITES is the first configured directory only, but whether the
+    file is already installed must span EVERY directory ComfyUI registers
+    under the kind's `folder_paths` key. ComfyUI keeps legacy folder names
+    alive under the same key (`diffusion_models` also covers `models/unet`;
+    `text_encoders` also covers `models/clip`), and `local.list_models` (the
+    Installed tab, via `folder_paths.get_filename_list`) already spans them
+    all -- so a model sitting in `models/unet` must read as installed on its
+    Civitai card too, instead of offering a redundant download that would
+    write a duplicate into `models/diffusion_models`.
+
+    Same security posture as `resolve_destination_path`: the `kind` whitelist
+    short-circuits before `folder_paths` is touched, filename/subfolder are
+    sanitised once up front, and every candidate goes through
+    `_candidate_under_root` against the root it was built under. Fails CLOSED
+    (`None`) on anything unresolvable.
+    """
+    folder = folder_for_kind(kind)
+    if folder is None:
+        return None
+
+    safe_name = sanitize_filename(filename)
+    if safe_name is None:
+        return None
+
+    safe_subfolder = validate_subfolder(subfolder)
+    if safe_subfolder is None:
+        return None
+
+    for root in local._model_dirs(folder):
+        candidate = _candidate_under_root(root, safe_subfolder, safe_name)
+        if candidate is not None and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def destination_exists(kind: object, subfolder: Any, filename: Any) -> bool:
-    """Whether `(kind, subfolder, filename)` already resolves to a REAL file
-    on disk -- decision 2's "already on disk => no download" check. `False`
-    for anything that doesn't even resolve to a valid destination (an
-    unresolvable destination obviously isn't "installed").
+    """Whether `(kind, subfolder, filename)` is already on disk in ANY of the
+    kind's configured directories -- decision 2's "already on disk => no
+    download" check (see `installed_path` for why this spans roots while the
+    write destination does not). `False` for anything that doesn't resolve.
 
     This is the guarantee a partial download must never satisfy: it only
-    ever inspects `dest_path` itself, never a `.part` sibling (see this
+    ever inspects the real file itself, never a `.part` sibling (see this
     module's own top docstring).
     """
-    path = resolve_destination_path(kind, subfolder, filename)
-    return path is not None and os.path.isfile(path)
+    return installed_path(kind, subfolder, filename) is not None
 
 
 def part_path_for(dest_path: str) -> str:
@@ -1307,6 +1358,7 @@ __all__ = (
     "validate_subfolder",
     "resolve_destination_path",
     "destination_exists",
+    "installed_path",
     "part_path_for",
     "is_allowed_download_url",
     "stream_download",

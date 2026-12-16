@@ -4325,8 +4325,99 @@ def _two_root_setup(tmp, folder="diffusion_models"):
     return first, legacy, restore
 
 
+def test_destination_exists_spans_every_configured_dir_but_writes_only_to_the_first():
+    # ComfyUI registers legacy dirs (models/unet, models/clip) under the SAME
+    # folder_paths key; a model in the legacy dir must read as installed.
+    for kind in ("unet", "text_encoders"):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, legacy, restore = _two_root_setup(tmp, folder=kind_folder(kind))
+            try:
+                assert download.destination_exists(kind, "", "m.safetensors") is False
+                assert download.installed_path(kind, "", "m.safetensors") is None
+                open(os.path.join(legacy, "m.safetensors"), "wb").close()
+                assert download.destination_exists(kind, "", "m.safetensors") is True
+                assert download.installed_path(kind, "", "m.safetensors") == os.path.join(legacy, "m.safetensors")
+                # The write destination is unchanged: first dir, even though the file exists in the second.
+                assert download.resolve_destination_path(kind, "", "m.safetensors") == os.path.join(first, "m.safetensors")
+                # First-dir copy still counts (and wins).
+                open(os.path.join(first, "m.safetensors"), "wb").close()
+                assert download.destination_exists(kind, "", "m.safetensors") is True
+                assert download.installed_path(kind, "", "m.safetensors") == os.path.join(first, "m.safetensors")
+            finally:
+                restore()
+
+
 def kind_folder(kind):
     return kinds.folder_for_kind(kind)
+
+
+def test_destination_exists_subfolder_in_legacy_dir_and_part_files_ignored():
+    with tempfile.TemporaryDirectory() as tmp:
+        first, legacy, restore = _two_root_setup(tmp, folder=kind_folder("unet"))
+        try:
+            os.makedirs(os.path.join(legacy, "sub"))
+            open(os.path.join(legacy, "sub", "m.safetensors"), "wb").close()
+            assert download.destination_exists("unet", "sub", "m.safetensors") is True
+            assert download.destination_exists("unet", "", "m.safetensors") is False
+            open(os.path.join(legacy, "p.safetensors.part"), "wb").close()
+            assert download.destination_exists("unet", "", "p.safetensors") is False
+        finally:
+            restore()
+
+
+def test_destination_exists_rejects_hostile_input_for_every_root():
+    with tempfile.TemporaryDirectory() as tmp:
+        first, legacy, restore = _two_root_setup(tmp, folder=kind_folder("unet"))
+        try:
+            # A real file the traversal would reach, outside both roots.
+            open(os.path.join(tmp, "secret.safetensors"), "wb").close()
+            open(os.path.join(legacy, "a.safetensors"), "wb").close()
+            for sub, name in (
+                ("", "../secret.safetensors"),
+                ("..", "secret.safetensors"),
+                ("../unet", "a.safetensors"),
+                ("/etc", "a.safetensors"),
+                ("", "/etc/passwd.safetensors"),
+                ("", "a\x00.safetensors"),
+                ("s\x00", "a.safetensors"),
+            ):
+                assert download.destination_exists("unet", sub, name) is False, (sub, name)
+                assert download.installed_path("unet", sub, name) is None, (sub, name)
+            # A symlink in the SECOND root escaping it is rejected against that root.
+            outside = os.path.join(tmp, "outside")
+            os.makedirs(outside)
+            open(os.path.join(outside, "z.safetensors"), "wb").close()
+            try:
+                os.symlink(outside, os.path.join(legacy, "escape"))
+            except (OSError, NotImplementedError):
+                return
+            assert download.destination_exists("unet", "escape", "z.safetensors") is False
+        finally:
+            restore()
+
+
+def test_installed_path_unwhitelisted_kind_does_not_touch_folder_paths():
+    previous = sys.modules.pop("folder_paths", None)
+    try:
+        assert download.installed_path("not-a-kind", "", "a.safetensors") is None
+        assert download.installed_path(None, "", "a.safetensors") is None
+        assert download.destination_exists("../../etc", "", "a.safetensors") is False
+    finally:
+        if previous is not None:
+            sys.modules["folder_paths"] = previous
+
+
+def test_single_dir_kind_behaves_as_before_for_installed_path():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.join(tmp, "loras")
+        os.makedirs(root)
+        restore = _install_fake_folder_paths(roots_by_folder={"loras": [root]}, names_by_folder={"loras": []})
+        try:
+            assert download.installed_path("loras", "", "a.safetensors") is None
+            open(os.path.join(root, "a.safetensors"), "wb").close()
+            assert download.installed_path("loras", "", "a.safetensors") == os.path.join(root, "a.safetensors")
+        finally:
+            restore()
 
 
 def test_destination_exists_true_only_when_the_real_file_is_present():
@@ -7364,6 +7455,11 @@ ALL_TESTS = [
     test_resolve_destination_path_rejects_hostile_filename_or_subfolder,
     test_resolve_destination_path_subfolder_that_escapes_root_via_realpath_is_rejected,
     test_destination_exists_true_only_when_the_real_file_is_present,
+    test_destination_exists_spans_every_configured_dir_but_writes_only_to_the_first,
+    test_destination_exists_subfolder_in_legacy_dir_and_part_files_ignored,
+    test_destination_exists_rejects_hostile_input_for_every_root,
+    test_installed_path_unwhitelisted_kind_does_not_touch_folder_paths,
+    test_single_dir_kind_behaves_as_before_for_installed_path,
     test_is_allowed_download_url,
     test_is_safe_redirect_https_and_not_private,
     test_is_safe_redirect_dns_name_resolving_to_a_private_address_is_rejected,
