@@ -402,6 +402,7 @@ test("subfolderFromDestinationField: an unknown kind has no root to strip -- the
 test("DEFAULT_ROOT_DISPLAY / TYPE_LABEL_FOR_KIND: loras is the only wired kind, per §7a", () => {
   assert.equal(DEFAULT_ROOT_DISPLAY.loras, "models/loras");
   assert.equal(TYPE_LABEL_FOR_KIND.loras, "LoRA");
+  assert.equal(TYPE_LABEL_FOR_KIND.text_encoders, "Text Encoder");
 });
 
 test("DEFAULT_ROOT_DISPLAY.unet is the REAL folder (kinds.py's KIND_TO_FOLDER['unet'] == 'diffusion_models'), not the folder-key literal", () => {
@@ -411,6 +412,10 @@ test("DEFAULT_ROOT_DISPLAY.unet is the REAL folder (kinds.py's KIND_TO_FOLDER['u
   // it became a visible lie the moment the Civitai modal's download-kind
   // selector made `unet` choosable.
   assert.equal(DEFAULT_ROOT_DISPLAY.unet, "models/diffusion_models");
+});
+
+test("DEFAULT_ROOT_DISPLAY.text_encoders is models/text_encoders (kinds.py's KIND_TO_FOLDER['text_encoders'])", () => {
+  assert.equal(DEFAULT_ROOT_DISPLAY.text_encoders, "models/text_encoders");
 });
 
 // =========================================================================

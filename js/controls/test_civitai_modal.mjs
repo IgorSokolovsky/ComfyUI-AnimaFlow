@@ -760,6 +760,27 @@ await asyncTest("openCivitaiModal: opening a second time closes the first instan
   }
 });
 
+await asyncTest("openCivitaiModal: a TextEncoder result (kind: text_encoders) is installable -- a download button, no NOT_INSTALLABLE_MESSAGE", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  const results = [makeResult({ modelId: 7, versionId: 7, name: "A Text Encoder", kind: "text_encoders", type: "TextEncoder" })];
+  stubFetch(async () => jsonResponse({ reason: "ok", message: "", results, next_cursor: null, public_only: false }));
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc });
+    await settle();
+    assert.equal(resultKind(results[0]), "text_encoders");
+    assert.equal(findAll(handle.scrim, "wtn-cm-nokind").length, 0);
+    const buttons = findAll(handle.scrim, "wtn-cm-action").filter((e) => e.textContent === "↓ Download");
+    assert.equal(buttons.length, 1);
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+  }
+});
+
 await asyncTest("openCivitaiModal: a kind: null result shows NO download button, just the honest quiet line -- and results are never client-side filtered by kind", async () => {
   _resetDownloadStateForTests();
   _resetModalForTests();

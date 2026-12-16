@@ -11,11 +11,14 @@ in this package (or `nodes/controls/lora_loader.py`) should ever interpolate
 a raw `kind` string into a path -- always go through `folder_for_kind` first
 and treat `None` as "reject the request".
 
-Wired: `loras`, `checkpoints` and `unet` are all ACTIVE as of M2b (docs/
-lora-loader-design.md §7c/"the modal") -- the toolbar modal's UNSCOPED
-search can return, and download, a result of any of the three, since its
-destination is derived from the RESULT's own type, not from a caller-locked
-kind. `checkpoints`/`unet` were already in the map (kept, unused, since M1)
+Wired: `loras`, `checkpoints` and `unet` became ACTIVE as of M2b (docs/
+lora-loader-design.md §7c/"the modal"), and `text_encoders` was activated
+later on the same footing -- the toolbar modal's UNSCOPED search can
+return, and download, a result of any of the four, since its destination
+is derived from the RESULT's own type, not from a caller-locked kind.
+`text_encoders` was activated so Civitai `TextEncoder` results are
+installable from the modal; it is download only, with no node picker wired
+to it. `checkpoints`/`unet` were already in the map (kept, unused, since M1)
 because retrofitting `kind` touches folder resolution, the sidecar path,
 the download destination, and the Civitai `type` filter all at once (design
 doc §7a); this is that deferred activation, made deliberately (see
@@ -37,16 +40,26 @@ KIND_TO_FOLDER = {
     "loras": "loras",
     "checkpoints": "checkpoints",
     "unet": "diffusion_models",
+    # `text_encoders` is the CURRENT folder_paths key ComfyUI renamed from the
+    # legacy `clip`; it still resolves the old `models/clip` directory under
+    # this same key. Matches `nodes/controls/_loaders_helpers.py`'s own
+    # `_FOLDER_FOR_KIND` (its `clip` loader row maps to `"text_encoders"`) --
+    # the same two-whitelists-must-agree reasoning as `unet` above.
+    "text_encoders": "text_encoders",
 }
 
-# `loras`, `checkpoints` and `unet` are all reachable today (M2b -- the
-# toolbar modal's unscoped search/download, docs/lora-loader-design.md
-# §7c). The Loader Panel reuse pass (M3) still owns wiring a NODE-embedded
+# `loras`, `checkpoints` and `unet` became reachable with M2b (the toolbar
+# modal's unscoped search/download, docs/lora-loader-design.md §7c), and
+# `text_encoders` was added to them afterwards, so all four are reachable
+# today. The Loader Panel reuse pass (M3) still owns wiring a NODE-embedded
 # picker onto `checkpoints`/`unet`, which is a separate step from this one.
 # Kept as its own explicit set -- not "whatever's in KIND_TO_FOLDER" -- so
 # turning a kind on for real is a one-line, deliberate change here, not an
-# accident of the whitelist growing.
-ACTIVE_KINDS = frozenset({"loras", "checkpoints", "unet"})
+# accident of the whitelist growing. `text_encoders` is the one that was
+# turned on this way after M2b: Civitai `TextEncoder` results are
+# installable from the modal (download only; no node picker is wired to
+# it).
+ACTIVE_KINDS = frozenset({"loras", "checkpoints", "unet", "text_encoders"})
 
 
 def folder_for_kind(kind: object) -> Optional[str]:

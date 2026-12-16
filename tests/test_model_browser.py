@@ -111,6 +111,18 @@ def test_loras_checkpoints_and_unet_are_all_active_kinds_as_of_m2b():
     assert kinds.is_active_kind("not-a-real-kind") is False
 
 
+def test_text_encoders_kind_is_whitelisted_and_active():
+    # Civitai `TextEncoder` results are installable: ComfyUI's current
+    # folder key (renamed from legacy `clip`), same as `_loaders_helpers`.
+    assert kinds.folder_for_kind("text_encoders") == "text_encoders"
+    assert kinds.is_active_kind("text_encoders") is True
+    assert kinds.KIND_TO_FOLDER == {
+        "loras": "loras", "checkpoints": "checkpoints",
+        "unet": "diffusion_models", "text_encoders": "text_encoders",
+    }
+    assert kinds.ACTIVE_KINDS == frozenset({"loras", "checkpoints", "unet", "text_encoders"})
+
+
 # ---------------------------------------------------------------------------
 # local.py -- safetensors metadata, preview discovery, path resolution --
 # against REAL temp files (no folder_paths needed for the header-reading
@@ -3461,6 +3473,7 @@ def test_type_for_kind_known_and_unknown():
     assert civitai_search.type_for_kind("loras") == "LORA"
     assert civitai_search.type_for_kind("checkpoints") == "Checkpoint"
     assert civitai_search.type_for_kind("unet") == "Checkpoint"
+    assert civitai_search.type_for_kind("text_encoders") == "TextEncoder"
     for bad in ("../../etc", "", None, 42, "LORAS"):
         assert civitai_search.type_for_kind(bad) is None, bad
 
@@ -3695,6 +3708,9 @@ def test_kind_for_type_maps_every_currently_supported_type():
     assert civitai_search.kind_for_type("LORA") == "loras"
     assert civitai_search.kind_for_type("Checkpoint") == "checkpoints"
     assert civitai_search.kind_for_type("UNet") == "unet"
+    assert civitai_search.kind_for_type("TextEncoder") == "text_encoders"
+    # TextEncoder is an unambiguous bijection with its kind.
+    assert civitai_search.type_for_kind("text_encoders") == "TextEncoder"
 
 
 def test_kind_for_type_locon_and_dora_map_to_loras_by_deliberate_decision():
@@ -4282,6 +4298,35 @@ def test_resolve_destination_path_subfolder_that_escapes_root_via_realpath_is_re
             assert download.resolve_destination_path("loras", "escape_link", "a.safetensors") is None
         finally:
             restore()
+
+
+def test_resolve_destination_path_and_destination_exists_for_text_encoders():
+    with tempfile.TemporaryDirectory() as tmp:
+        te_root = os.path.join(tmp, "text_encoders")
+        os.makedirs(te_root)
+        restore = _install_fake_folder_paths(roots_by_folder={"text_encoders": [te_root]}, names_by_folder={"text_encoders": []})
+        try:
+            assert download.resolve_destination_path("text_encoders", "", "t5.safetensors") == os.path.join(te_root, "t5.safetensors")
+            assert download.resolve_destination_path("text_encoders", "sub", "t5.safetensors") == os.path.join(te_root, "sub", "t5.safetensors")
+            assert download.resolve_destination_path("text_encoders", "", "../x.safetensors") is None
+            assert download.destination_exists("text_encoders", "", "t5.safetensors") is False
+            open(os.path.join(te_root, "t5.safetensors"), "wb").close()
+            assert download.destination_exists("text_encoders", "", "t5.safetensors") is True
+        finally:
+            restore()
+
+
+def _two_root_setup(tmp, folder="diffusion_models"):
+    first = os.path.join(tmp, "diffusion_models")
+    legacy = os.path.join(tmp, "unet")
+    os.makedirs(first)
+    os.makedirs(legacy)
+    restore = _install_fake_folder_paths(roots_by_folder={folder: [first, legacy]}, names_by_folder={folder: []})
+    return first, legacy, restore
+
+
+def kind_folder(kind):
+    return kinds.folder_for_kind(kind)
 
 
 def test_destination_exists_true_only_when_the_real_file_is_present():
@@ -7062,6 +7107,8 @@ ALL_TESTS = [
     test_folder_for_kind_known_kinds,
     test_folder_for_kind_rejects_traversal_and_garbage,
     test_loras_checkpoints_and_unet_are_all_active_kinds_as_of_m2b,
+    test_text_encoders_kind_is_whitelisted_and_active,
+    test_resolve_destination_path_and_destination_exists_for_text_encoders,
     test_read_safetensors_metadata_real_file,
     test_read_safetensors_metadata_missing_or_truncated_file_never_raises,
     test_read_safetensors_metadata_garbage_length_prefix_never_raises,

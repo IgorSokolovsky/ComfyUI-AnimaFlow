@@ -29,7 +29,7 @@ caller supplies an explicit `types` list, which IS a raw-ish client value
 same "never forward an unvalidated value raw" discipline, extended from
 `kind` to `types` for the one caller that has no `kind` to derive it from.
 `kind_for_type` is the reverse direction: given one of a search RESULT's
-own Civitai `type` values, which (if any) of our three kinds it could land
+own Civitai `type` values, which (if any) of our four kinds it could land
 in -- see its own docstring for why it isn't simply `TYPE_FOR_KIND`
 inverted.
 
@@ -57,9 +57,9 @@ from .kinds import folder_for_kind
 
 # kind -> Civitai's own `types` filter value (§7a's table, extended to the
 # search request), used when a caller LOCKS a search to one `kind` (the two
-# node-embedded pickers). All three of `loras`/`checkpoints`/`unet` are
-# active kinds as of M2b (`kinds.ACTIVE_KINDS`) -- only `loras` has a live
-# NODE picker wired to it today (the Loader Panel reuse pass, M3, is what
+# node-embedded pickers). `loras`/`checkpoints`/`unet` are active kinds as
+# of M2b, and `text_encoders` after them (`kinds.ACTIVE_KINDS`) -- only
+# `loras` has a live NODE picker wired to it today (the Loader Panel reuse pass, M3, is what
 # wires the other two into a picker); `checkpoints`/`unet` are already
 # reachable via this same route through the toolbar modal's UNSCOPED search
 # (which doesn't use this table at all -- see `KIND_FOR_TYPE` instead).
@@ -67,6 +67,10 @@ TYPE_FOR_KIND: Dict[str, str] = {
     "loras": "LORA",
     "checkpoints": "Checkpoint",
     "unet": "Checkpoint",
+    # Unlike the `checkpoints`/`unet` pair above, this one IS an unambiguous
+    # bijection: Civitai's `TextEncoder` type means exactly this folder and
+    # nothing else, so it round-trips with `KIND_FOR_TYPE["TextEncoder"]`.
+    "text_encoders": "TextEncoder",
 }
 
 # Civitai's own enum values for these two filters (§7c-i's table) -- kept
@@ -231,7 +235,7 @@ def type_for_kind(kind: object) -> Optional[str]:
 # all -- this table only ever maps INTO that set, never invents a kind of
 # its own.
 #
-# Three decisions worth naming for today's four entries, as the model for
+# Four decisions worth naming for today's six entries, as the model for
 # how a future addition should be justified:
 #   - `Checkpoint` -> `checkpoints`, never `unet` -- Civitai's `Checkpoint`
 #     type IS a full checkpoint file in the ordinary sense, and there is no
@@ -252,6 +256,12 @@ def type_for_kind(kind: object) -> Optional[str]:
 #     (weight-decomposed LoRA) that ComfyUI's `LoraLoader` also loads
 #     straight out of `models/loras` (owner direction, 2026-07-31: "apply
 #     the same standard" as `LoCon`/`LORA`).
+#   - `TextEncoder` -> `text_encoders`: unambiguous, unlike `Checkpoint` --
+#     it names exactly one folder, so no per-download destination choice is
+#     needed. The folder key is the one `nodes/controls/_loaders_helpers.py`
+#     already uses for its `clip` loader row (ComfyUI renamed it from the
+#     legacy `clip`; `models/clip` still resolves under the same key). It was
+#     already searchable (`VALID_CIVITAI_TYPES`) but not installable.
 #
 # A type with NO entry here maps to `None` (see `kind_for_type` below) --
 # the safety net that stops a Workflow JSON (or anything else we can't
@@ -266,6 +276,7 @@ KIND_FOR_TYPE: Dict[str, str] = {
     "DoRA": "loras",
     "Checkpoint": "checkpoints",
     "UNet": "unet",
+    "TextEncoder": "text_encoders",
 }
 
 
@@ -274,7 +285,7 @@ def kind_for_type(civitai_type: object) -> Optional[str]:
     record) -> our `kind`, or `None` when we have no folder for it (an
     unmapped type like `"Workflows"`, or anything not a recognised string at
     all) -- see `KIND_FOR_TYPE`'s own comment for the reasoning behind
-    today's three entries and how a future one should be justified. Never
+    today's six entries and how a future one should be justified. Never
     raises."""
     if not isinstance(civitai_type, str):
         return None

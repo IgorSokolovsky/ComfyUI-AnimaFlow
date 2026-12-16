@@ -212,7 +212,7 @@ export function formatDeleteFileSize(bytes) {
 // again -- kept as two copies rather than one shared export/import, per this
 // comment's own "no dependency on a track file" reasoning above; a test can
 // import both without creating that dependency in the shipped module.
-const ROOT_FOR_KIND = { loras: "models/loras", checkpoints: "models/checkpoints", unet: "models/diffusion_models" };
+const ROOT_FOR_KIND = { loras: "models/loras", checkpoints: "models/checkpoints", unet: "models/diffusion_models", text_encoders: "models/text_encoders" };
 
 /** The folder line the confirm dialog shows -- the kind's own root, plus any
  * subfolder prefix carried in `name` itself (`folder_paths`' own convention:

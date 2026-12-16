@@ -521,11 +521,11 @@ export function injectStyles(doc) {
  * parameterised from day one (§7a), only `loras` reachable from a live route
  * today. Falls back to the bare literal `"models"` for an unknown/future
  * kind rather than guessing a folder name that might not exist. */
-export const DEFAULT_ROOT_DISPLAY = { loras: "models/loras", checkpoints: "models/checkpoints", unet: "models/diffusion_models" };
+export const DEFAULT_ROOT_DISPLAY = { loras: "models/loras", checkpoints: "models/checkpoints", unet: "models/diffusion_models", text_encoders: "models/text_encoders" };
 
 /** `kind` -> the label shown on the LOCKED `type:` pill (§7c-i: "only `type`
  * is locked, shown but not changeable"). */
-export const TYPE_LABEL_FOR_KIND = { loras: "LoRA", checkpoints: "Checkpoint", unet: "UNet" };
+export const TYPE_LABEL_FOR_KIND = { loras: "LoRA", checkpoints: "Checkpoint", unet: "UNet", text_encoders: "Text Encoder" };
 
 /** A compact "12.4k"-style count -- `""`/`"0"` never invented for garbage
  * input (negative/non-finite/non-numeric degrades to `"0"`, matching
