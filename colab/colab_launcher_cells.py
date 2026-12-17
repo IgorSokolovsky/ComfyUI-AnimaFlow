@@ -306,7 +306,9 @@ def _split_templates_requirement(req_text):
     back to a stock install instead of guessing."""
     kept, found = [], None
     for line in req_text.splitlines():
-        head = re.split(r"[=<>!~\[;# ]", line.strip(), 1)[0].strip().lower().replace("_", "-")
+        # maxsplit by KEYWORD: passing it positionally is deprecated as of Python
+        # 3.13 (Colab is on 3.13.18) and warns on every requirements line.
+        head = re.split(r"[=<>!~\[;# ]", line.strip(), maxsplit=1)[0].strip().lower().replace("_", "-")
         if head == _TEMPLATES_PKG:
             found = line.strip()
         else:
