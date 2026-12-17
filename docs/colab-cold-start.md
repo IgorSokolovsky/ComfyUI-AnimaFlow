@@ -259,9 +259,47 @@ pip, and pre-warming will never touch it.
 | launch (pre-warm + boot) | ~33 min | **~8m 10s** |
 | **cold start, end to end** | **~37 min** | **~9m 30s** |
 
-Remaining, in order of size: ComfyUI-Manager's ~132s (network + pip, its own settings),
-and the pre-warm's 286s, which is now bounded by Drive's sublinear response to concurrency
-rather than by anything in this launcher.
+### ComfyUI-Manager's ~132s, read from its source
+
+Two independent costs, and only one of them was ours.
+
+**Prestartup, 62s — our bug, fixed.** `prestartup_script.py` checks that
+`git`/`toml`/`rich`/`chardet`/`nh3` import and, on `ModuleNotFoundError`, runs
+`pip install -r requirements.txt` with **no `--target`** — so they land in the runtime's
+site-packages, which Colab wipes. The check therefore failed on every cold start.
+
+It was missed because Manager is cloned by `bootstrap_env`, not listed in `node_packs`,
+and `install_all_reqs` only walks that list. Every other pack's deps were persisted to
+Drive; Manager's never were. `bootstrap_env` now installs them into `PY_DEPS` too.
+
+That 62s was flat at 62.0s / 62.1s across the warm and cold `py_deps` runs — which is how
+we knew it was pip and network rather than FUSE, before reading a line of Manager's code.
+
+**Import, ~70s — Manager's own design, a user choice.** It fetches five registries at
+startup (`custom-node-list`, `extension-node-map`, `github-stats`, `model-list`,
+`api.comfy.org/nodes`). From `manager_core.py`:
+
+```python
+'network_mode': 'public',   # public | private | offline
+'db_mode':      'cache',    # local | cache | remote
+...
+if get_config()['network_mode'] != 'public':
+    dont_wait = True
+```
+
+Anything other than `public` sets `dont_wait`, so startup stops blocking on those
+fetches. `offline` additionally serves everything from the local cache. The cost is live
+node-registry data: Manager can't show or install new nodes until it's back on `public`.
+
+Config lives at `ComfyUI/user/__manager/config.ini`, and `user/` is symlinked to Drive, so
+the setting persists across runtimes. **Not changed here — it trades away functionality,
+so it's the owner's call.**
+
+### Where it stands
+
+Remaining: the pre-warm's 286s, now bounded by Drive's sublinear response to concurrency
+rather than by anything in this launcher, and Manager's ~70s import if `network_mode` is
+ever switched.
 
 ## Suggested order
 

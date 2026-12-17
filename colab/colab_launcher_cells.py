@@ -514,6 +514,24 @@ def bootstrap_env(force, log, ref=""):
     else:
         log("▸ ComfyUI-Manager present")
 
+    # Manager's OWN requirements -> Drive deps, every bootstrap.
+    #
+    # Manager's prestartup_script checks that git/toml/rich/chardet/nh3 import
+    # and, on ModuleNotFoundError, runs `pip install -r requirements.txt` with NO
+    # --target -- so they land in the runtime's site-packages, which Colab wipes.
+    # The check therefore fails on every cold start and Manager pip-installs
+    # before ComfyUI has even started: measured at 62s, and flat at 62.0s/62.1s
+    # whether Drive was warm or cold, which is how we know it is pip and network
+    # rather than FUSE.
+    #
+    # It was missed because Manager is cloned HERE, not listed in `node_packs`,
+    # and `install_all_reqs` only walks that list -- so every other pack's deps
+    # were persisted to Drive and Manager's never were.
+    #
+    # Repeat runs are a fast no-op: `_pydeps_env` puts PY_DEPS on PYTHONPATH so
+    # pip recognises what is already installed there.
+    _install_reqs(mgr, log)
+
     try:
         import torch
         dev = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "None"
