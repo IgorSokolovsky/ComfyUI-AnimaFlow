@@ -1,0 +1,141 @@
+# Colab cold start — measurements and the staging plan
+
+Status: **diagnosis complete, fix not built.** Measured 2026-12-17 on an L4 runtime.
+Numbers come from the launcher's own `⏱` instrumentation and ComfyUI's import table,
+not from reading code — an earlier round of code-reading ranked the causes wrong.
+
+## What a cold start actually costs
+
+| Phase | Time | Share |
+|---|---|---|
+| ComfyUI boot → `:8188` | **~33 min** | 87% |
+| `pip` ComfyUI requirements | 4m 28s | 13% |
+| clone ComfyUI (109 MB) | 7.5s | 0.4% |
+| checkout / symlinks | <2s | — |
+
+The 109 MB clone, which looked like an obvious target, is **7.5 seconds**. Don't touch it.
+
+`pip` is already addressed: 659 MB of the ~858 MB it installed was workflow-template
+*media*, now skipped (`SKIP_TEMPLATE_MEDIA`), and `PIP_CACHE` moved off Drive.
+
+Everything left is the boot.
+
+## The boot is file-open latency, not computation
+
+Custom-node import times, 32m 45s total:
+
+| pack | time |
+|---|---|
+| was-node-suite-comfyui | 1338.4s (68%) |
+| ComfyUI-RMBG | 233.3s |
+| ComfyUI-Pixaroma | 92.6s |
+| ComfyUI-Manager | 53.0s |
+| **ComfyUI-AnimaFlow** | **52.3s** |
+| Civicomfy | 43.1s |
+| ComfyUI-Crystools | 40.6s |
+| 7 more | ~111s |
+
+Two independent proofs that this is I/O, not Python:
+
+1. **AnimaFlow takes 52 seconds.** It is pure Python, a few dozen small files, no heavy
+   imports. There is no computation there to be slow.
+2. **WAS reports `749 nodes from 731 modules in 684538 ms`** — **0.94 s per module**.
+   That is a per-file round trip, repeated 731 times.
+
+`custom_nodes` is a symlink to Drive, so every module import is a cold FUSE read.
+`py_deps` is on Drive too (hydra imported from there in the same log).
+
+### The decisive measurement
+
+**A Stop + Launch in the same runtime boots in 25.5 seconds** (launcher's own `⏱`), with
+9.7s of that in custom-node imports. Same files, same symlinks, same packs, same Drive —
+the only difference is that the files are warm. Measured side by side:
+
+| pack | cold | warm | ratio |
+|---|---|---|---|
+| was-node-suite-comfyui | 1338.4s | **4.9s** | 273× |
+| ComfyUI-RMBG | 233.3s | 1.4s | 167× |
+| ComfyUI-Pixaroma | 92.6s | 0.4s | 232× |
+| ComfyUI-Manager | 53.0s | 0.5s | 106× |
+| ComfyUI-AnimaFlow | 52.3s | 0.2s | 261× |
+| Civicomfy | 43.1s | 0.3s | 144× |
+| ComfyUI-Crystools | 40.6s | 0.6s | 68× |
+| rgthree-comfy | 27.4s | 0.1s | 274× |
+| **total imports** | **1964.8s** | **9.7s** | **202×** |
+
+WAS's own counter says it cleanest: `749 nodes from 731 modules` in **684538 ms cold vs
+2496 ms warm** — 937 ms per module against 3.4 ms. Identical work, 274× apart.
+
+So **~33 minutes is the cost of reading each file for the first time**, and the Python
+work behind all of it is worth ten seconds. That bounds the achievable win precisely: get
+the bytes to the runtime once, cheaply, and boot approaches 25s.
+
+It also reframes the fix. The problem is not "Drive is slow"; it is **thousands of cold,
+serial, latency-bound round trips**. Anything that converts those into one bulk transfer
+wins, whether or not the files end up on local disk.
+
+## Options
+
+### A. Pre-warm the cache in parallel (recommended first)
+Before launching, read every file under `custom_nodes` (and `py_deps`) with high
+concurrency — e.g. a pool of workers doing `cat > /dev/null`, or `tar cf /dev/null`.
+Latency-bound work parallelises almost linearly; the imports then hit a warm cache.
+
+- **Keeps the current layout.** `custom_nodes` stays a symlink to Drive, so pack-local
+  writes (WAS's `was_suite_settings.json`, anything a pack stores beside itself) still
+  persist, and nothing about `sync_packs` changes.
+- Cheap to try, trivial to revert, and the `⏱` line measures it directly.
+- **Risk:** relies on the warmed cache surviving until import. RAM is 54 GB here and the
+  pack tree is far smaller, so page cache should hold it — but this is the assumption to
+  verify, and the reason this is a measurement, not a conclusion.
+- **The warm restart is proof this works in principle**: the warm run reads the same files
+  from the same Drive mount and pays ~nothing. Nothing has to move for the cost to vanish;
+  the bytes only have to arrive once. The open question is purely how fast a deliberate
+  bulk/parallel read can do what 33 minutes of serial, one-file-at-a-time imports did.
+- Note `py_deps` is in `sys.path` and on Drive (hydra imports from there in both logs), so
+  Python's import machinery stats that Drive directory too. Include it in the warm-up.
+
+### B. Stage enabled packs to local disk
+`rsync` Drive → `/content/custom_nodes` at launch; point ComfyUI at the local copy.
+
+- Strictly faster than A at import time (local disk, no FUSE at all).
+- **Also makes `enabled: false` mean something.** Today a disabled pack still sits in the
+  Drive folder and ComfyUI imports it regardless — the launcher's own enable toggle does
+  not affect what boots. Staging only enabled packs fixes that.
+- **Cost: pack-local writes stop persisting.** Code comes from git so that is fine;
+  per-pack settings files written inside the pack directory are lost each session.
+  `user/` is separately symlinked to Drive, so ComfyUI-Manager's config is unaffected.
+- Open question: `py_deps` size. Copying several GB per boot could eat the win; measure
+  before including it.
+
+### C. Drop packs that aren't used
+`was-node-suite-comfyui` alone is **22 minutes** of the 33. If it isn't needed, removing
+it is the single largest win available and costs nothing to implement.
+
+This is a user decision, not an engineering one — but note that until option B lands,
+"disabling" it in the launcher does **not** stop ComfyUI importing it. It has to leave the
+Drive `custom_nodes` folder.
+
+## Suggested order
+
+1. **C** — free, if the packs genuinely aren't wanted.
+2. **A** — non-invasive, preserves today's semantics, one measured cold start proves it.
+3. **B** — only if A falls short, since it trades away pack-local persistence.
+
+Re-measure after each with the `⏱ Cold-start breakdown`; `launcher_timings.jsonl` on
+Drive keeps the before/after side by side.
+
+## Observed in passing
+
+Colab's network is fast: the warm run pulled a 6.3 MB pinggy wheel at **31.6 MB/s**. The
+old Drive-backed `PIP_CACHE` moved ~858 MB at about 3.2 MB/s. That is the measurement
+behind moving the pip cache to `/content` — PyPI is roughly ten times quicker than reading
+our own cache back off Drive.
+
+## Related fix already landed
+
+The 30-minute readiness deadline fired ~3 minutes before this boot finished, and
+`launch_comfy` returned before opening the tunnel — leaving a working server unreachable,
+with pressing Launch again answering only "Already running." `ensure_tunnel` is now split
+out and attaches a tunnel to an already-running server, and a server that answers right at
+the deadline is no longer abandoned.
