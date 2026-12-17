@@ -184,8 +184,50 @@ Roots are now warmed **in order, each to completion** — `custom_nodes` before 
 so if the cap ever does bite, it is the less critical root that loses. Under the old
 all-at-once walk the two interleaved and the cap cut across both.
 
-Still unproven: whether 256 workers finishes. If it caps again, the log now reports
-per-root files/s, and the next lever is either more workers or fewer files (see C).
+### Second measured run (256 workers, was-node-suite removed) — finished
+
+| | |
+|---|---|
+| pre-warm | **4m 46s** — completed, no cap |
+| &nbsp;&nbsp;`custom_nodes` | 1995 files, 40 MB, 16s (124 files/s) |
+| &nbsp;&nbsp;`py_deps` | 39231 files, 1402 MB, **270s** (145 files/s) |
+| boot → `:8188` | **3m 24s** (from ~33 min) |
+| **launch total** | **~8m 10s** |
+
+Two things changed at once — 256 workers and dropping was-node-suite — so they can't be
+cleanly separated. What the file counts do say: the totals barely moved (40950 capped
+before, 41226 complete now), so WAS was a small share of FILES and a huge share of
+*modules*. Its removal bought import time; the extra workers bought warm-up throughput.
+
+**Concurrency has gone sublinear.** 64 workers gave 68 files/s; 256 gave 144. 4× the
+workers for 2.1× the rate — Drive is pushing back now. 512 would likely add ~1.3×, not 2×,
+so more workers is no longer the lever. **Fewer files is.**
+
+### What is left, and it is no longer Drive
+
+Boot is 204s, and two thirds of it is one pack:
+
+| | |
+|---|---|
+| ComfyUI-Manager import | 69.9s |
+| ComfyUI-Manager prestartup | 62.1s |
+| ComfyUI-RMBG | 32.4s |
+| the other 11 packs, together | 11.2s |
+| torch / CUDA / security scan | ~28s |
+
+Manager's 132s is **network and pip, not FUSE** — it fetches five registry JSONs
+(`custom-node-list`, `extension-node-map`, `github-stats`, `model-list`, `api.comfy.org`)
+and runs a pip install at prestartup, every boot. Pre-warming cannot touch it. Manager's
+own `network_mode` / update-check settings are where that goes, not this launcher.
+
+### The open question: is warming `py_deps` worth it?
+
+It costs **270s** and it clearly buys something — RMBG, which pulls hydra/omegaconf from
+there, went 233s cold → 122s half-warm → **32.4s** fully warm. Whether 270s of warming
+saves more than 270s of boot has **not** been measured.
+
+`PREWARM_PATHS` exists to settle that in one line: drop `PY_DEPS` from it, take one cold
+start, compare. If boot grows by less than ~250s, warming it was a net loss.
 
 ## Suggested order
 

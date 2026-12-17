@@ -725,6 +725,20 @@ PREWARM_MAX_FILE_BYTES = 64 << 20   # skip model weights; imports never read tho
 PREWARM_EXTENSIONS = {".py", ".pyc", ".so", ".pyd", ".json", ".yaml", ".yml",
                       ".toml", ".cfg", ".ini", ".txt", ".pth"}
 PREWARM_SKIP_DIRS = {".git", "node_modules", ".github", ".ipynb_checkpoints"}
+# Which Drive roots to warm, IN ORDER (see prewarm_drive: each is finished before
+# the next starts, so earlier entries win under the cap).
+#
+# Measured 2026-12-17 with 256 workers, both roots warmed to completion:
+#   custom_nodes   1995 files,   40 MB,  16s
+#   py_deps       39231 files, 1402 MB, 270s   <- 94% of the time, 95% of the files
+# Boot afterwards was 3m24s, down from ~33 min.
+#
+# py_deps is therefore the obvious next question, and it is genuinely open: it
+# costs 270s to warm, and it clearly BUYS something (ComfyUI-RMBG, which pulls
+# hydra/omegaconf from there, went 233s cold -> 122s half-warm -> 32s fully warm).
+# Whether 270s of warming saves more than 270s of boot has not been measured.
+# Drop PY_DEPS from this list to run that experiment; it is one line either way.
+PREWARM_PATHS = [CN_DIR, PY_DEPS]   # custom_nodes first: it is what boots
 # A dict, not a bare bool, so `sync_packs` can clear it without a global statement.
 _PREWARM_DONE = {}
 
@@ -953,7 +967,7 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
         # this so a newly added pack still gets warmed.
         log("▸ pre-warming Drive (custom_nodes + py_deps)…")
         with timed("pre-warm Drive cache", log):
-            prewarm_drive([CN_DIR, PY_DEPS], log)
+            prewarm_drive(PREWARM_PATHS, log)
         _PREWARM_DONE["done"] = True
     log("▸ starting ComfyUI…")
     # -u + PYTHONUNBUFFERED so ComfyUI flushes to the log file promptly.
