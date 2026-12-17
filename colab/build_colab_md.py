@@ -23,6 +23,7 @@ without inviting anyone to paste it in pieces.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -160,6 +161,47 @@ def render(
     return "\n".join(out).rstrip() + "\n"
 
 
+def write_notebook(path: Path, cells: list[dict]) -> str:
+    """Rewrite the ready-to-run `.ipynb`'s code cells from the SAME cell bodies the
+    markdown is built from, so the notebook cannot drift from `*_cells.py`.
+
+    Why this exists: the notebook used to be a hand-made export, and it silently fell
+    41 lines behind the source -- the file the docs call "ready to use" was shipping
+    older code than the repo. Generating it removes that whole class of bug.
+
+    Three things it preserves and one it deliberately drops:
+      * notebook-level metadata (Colab's gpuType/machine_shape, kernelspec,
+        accelerator) -- those are real settings, not derivable from the source;
+      * each cell's Colab `id`, so re-running this doesn't churn the diff;
+      * cell order, one source CELL to one code cell.
+      * outputs and execution_count are always cleared. A Colab EXPORT carries both,
+        and a token typed into a form field lands in the output -- the hazard the
+        markdown already warns about. Generating instead of exporting makes that
+        leak structurally impossible.
+
+    The cell BODY is used, not the source block including its `# ==== CELL n ====`
+    marker: `#@title` has to be the cell's first line or Colab won't render the form.
+    """
+    nb = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
+        "nbformat": 4, "nbformat_minor": 0, "metadata": {}, "cells": []
+    }
+    old = nb.get("cells", [])
+    out = []
+    for i, cell in enumerate(cells):
+        body = "\n".join(cell["body"]).strip("\n") + "\n"
+        prev = old[i] if i < len(old) else {}
+        out.append({
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": prev.get("metadata", {}),   # keeps Colab's per-cell id
+            "outputs": [],
+            "source": body.splitlines(keepends=True),
+        })
+    nb["cells"] = out
+    path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return f"{len(out)} cells"
+
+
 def main() -> int:
     written = 0
     for source_name, target_name, title, notebook in SOURCES:
@@ -179,6 +221,8 @@ def main() -> int:
         inner = sum(len(c["sections"]) for c in cells)
         print(f"wrote {target_name}: {len(cells)} cells, {inner} sections")
         written += 1
+        if ready:
+            print(f"wrote {ready}: {write_notebook(HERE / ready, cells)}")
     return 0 if written else 1
 
 
