@@ -1,6 +1,6 @@
 # Colab cold start — measurements and the staging plan
 
-Status: **diagnosed, pre-warm built, awaiting a measured cold start.** L4 runtime, 2026-12-17.
+Status: **pip fixed and confirmed; pre-warm built, measured once, retuned.** L4, 2026-12-17.
 Numbers come from the launcher's own `⏱` instrumentation and ComfyUI's import table,
 not from reading code — an earlier round of code-reading ranked the causes wrong.
 
@@ -149,6 +149,43 @@ it is the single largest win available and costs nothing to implement.
 This is a user decision, not an engineering one — but note that until option B lands,
 "disabling" it in the launcher does **not** stop ComfyUI importing it. It has to leave the
 Drive `custom_nodes` folder.
+
+## Suggested order
+
+### First measured pre-warm run (64 workers) — worked, didn't finish
+
+| | |
+|---|---|
+| warmed | 40950 files, 6806 dirs, 1445 MB |
+| rate | 68 files/s (2.4 MB/s, avg file 36 KB) |
+| result | hit the 600s cap with work left |
+| boot after | 16m 11s (from ~33 min) |
+
+The split in the import table is the proof it works, and the proof it didn't finish:
+
+| pack | cold | after partial warm |
+|---|---|---|
+| ComfyUI-Pixaroma | 92.6s | **0.3s** |
+| ComfyUI-AnimaFlow | 52.3s | **0.2s** |
+| ComfyUI-Crystools | 40.6s | **6.8s** |
+| was-node-suite | 1338.4s | 505.8s |
+| ComfyUI-RMBG | 233.3s | 122.6s |
+
+Packs it reached are at warm speed. Packs it didn't are not. Nothing is wrong with the
+mechanism — it ran out of budget.
+
+**The rate scales linearly with workers.** 68 files/s across 64 workers is 1.07 files/s
+each, which is exactly the ~0.94s per-file latency a serial cold import pays. 64 workers
+bought ~64×, so Drive is not throttling; this is pure latency and concurrency is the dial.
+Retuned to **256 workers** (projected ~273 files/s, ~150s for the files seen) with a 900s
+cap.
+
+Roots are now warmed **in order, each to completion** — `custom_nodes` before `py_deps` —
+so if the cap ever does bite, it is the less critical root that loses. Under the old
+all-at-once walk the two interleaved and the cap cut across both.
+
+Still unproven: whether 256 workers finishes. If it caps again, the log now reports
+per-root files/s, and the next lever is either more workers or fewer files (see C).
 
 ## Suggested order
 

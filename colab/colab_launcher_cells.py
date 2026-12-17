@@ -668,13 +668,16 @@ def download_models(cfg, log):
 # The directory walk is parallel too, deliberately -- a serial os.walk over Drive
 # is itself thousands of round trips and would hand back much of the win.
 PREWARM_ENABLED = True
-PREWARM_WORKERS = 64
-PREWARM_TIMEOUT_S = 600          # never let a warm-up outlast the boot it speeds up
+# 256, not 64. Measured 2026-12-17 with 64: 40950 files in 600s = 68 files/s, or
+# 1.07 files/s PER WORKER -- exactly the ~0.94s/file latency a serial cold import
+# pays. 64 workers bought almost exactly 64x, so Drive is NOT throttling and the
+# rate scales with concurrency. That run hit the cap with work left, boot still
+# took 16m, and the packs it HAD reached were instant (Pixaroma 92.6s -> 0.3s,
+# AnimaFlow 52.3s -> 0.2s) while the ones it hadn't were not (WAS 1338s -> 506s).
+# The fix is finishing, not warming differently.
+PREWARM_WORKERS = 256
+PREWARM_TIMEOUT_S = 900          # never let a warm-up outlast the boot it speeds up
 PREWARM_MAX_FILE_BYTES = 64 << 20   # skip model weights; imports never read those
-# Only what the import machinery actually opens. Web assets (.js/.css) are served
-# later, on demand, so warming them would buy nothing for boot time. __pycache__
-# is deliberately NOT skipped: Python reads .pyc in preference to .py, so leaving
-# it cold would leave the import path cold.
 # Known limit: files inside *.dist-info / *.egg-info have NO extension
 # (METADATA, RECORD, WHEEL), so package metadata is not warmed. Plain imports
 # don't read it; entry-point lookups do. Left out until a measurement says it
@@ -689,103 +692,124 @@ def prewarm_drive(paths, log, workers=PREWARM_WORKERS, timeout=PREWARM_TIMEOUT_S
     """Read every import-relevant file under `paths` once, concurrently, so the
     imports that follow hit a warm cache instead of a cold Drive round trip.
 
-    Reads and discards; it changes nothing on disk. Never raises -- a pre-warm
-    that fails must cost time and nothing else, so every error is counted and the
-    launch carries on. Returns a stats dict (also used by the tests).
+    `paths` is warmed IN ORDER, each to completion, and the order is load-bearing:
+    custom_nodes before py_deps, so that if the cap does cut the warm-up short it
+    is the less critical root that loses. The first capped run proved why -- the
+    packs it reached imported instantly and the ones it didn't still cost minutes.
+
+    Reads and discards; changes nothing on disk. Never raises -- a pre-warm that
+    fails must cost time and nothing else. Returns a stats dict (used by tests).
     """
     import concurrent.futures, threading
-    stats = {"dirs": 0, "files": 0, "bytes": 0, "errors": 0, "timed_out": False}
+    totals = {"dirs": 0, "files": 0, "bytes": 0, "errors": 0, "timed_out": False}
     lock = threading.Lock()
-    done = threading.Event()
     stop = threading.Event()
-    outstanding = 0
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    deadline = time.monotonic() + timeout
 
-    def submit(fn, arg):
-        # Counted BEFORE the task is queued, and decremented in the task's own
-        # `finally` AFTER it has queued its children -- so `outstanding` can never
-        # hit zero while work remains, and `done` is never set early.
-        nonlocal outstanding
-        with lock:
-            outstanding += 1
-        def run():
-            nonlocal outstanding
+    def warm_root(root):
+        done = threading.Event()
+        state = {"outstanding": 0, "dirs": 0, "files": 0, "bytes": 0, "errors": 0}
+
+        def submit(fn, arg):
+            # Counted BEFORE the task is queued and decremented in its own
+            # `finally` AFTER it has queued its children, so `outstanding` cannot
+            # hit zero while work remains and `done` is never set early.
+            with lock:
+                state["outstanding"] += 1
+            def run():
+                try:
+                    if not stop.is_set():
+                        fn(arg)
+                except Exception:
+                    with lock:
+                        state["errors"] += 1
+                finally:
+                    with lock:
+                        state["outstanding"] -= 1
+                        if state["outstanding"] == 0:
+                            done.set()
+            pool.submit(run)
+
+        def read_file(path):
             try:
-                if not stop.is_set():
-                    fn(arg)
-            except Exception:
+                with open(path, "rb") as f:
+                    n = 0
+                    while not stop.is_set():
+                        chunk = f.read(1 << 20)
+                        if not chunk:
+                            break
+                        n += len(chunk)
                 with lock:
-                    stats["errors"] += 1
-            finally:
-                with lock:
-                    outstanding -= 1
-                    if outstanding == 0:
-                        done.set()
-        pool.submit(run)
-
-    def read_file(path):
-        try:
-            with open(path, "rb") as f:
-                n = 0
-                while not stop.is_set():
-                    chunk = f.read(1 << 20)
-                    if not chunk:
-                        break
-                    n += len(chunk)
-            with lock:
-                stats["files"] += 1
-                stats["bytes"] += n
-        except OSError:
-            with lock:
-                stats["errors"] += 1
-
-    def walk_dir(d):
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            with lock:
-                stats["errors"] += 1
-            return
-        with lock:
-            stats["dirs"] += 1
-        for e in entries:
-            if stop.is_set():
-                return
-            try:
-                if e.is_dir(follow_symlinks=False):
-                    if e.name not in PREWARM_SKIP_DIRS:
-                        submit(walk_dir, e.path)
-                elif e.is_file(follow_symlinks=False):
-                    if os.path.splitext(e.name)[1].lower() in PREWARM_EXTENSIONS:
-                        try:
-                            if e.stat(follow_symlinks=False).st_size <= PREWARM_MAX_FILE_BYTES:
-                                submit(read_file, e.path)
-                        except OSError:
-                            with lock:
-                                stats["errors"] += 1
+                    state["files"] += 1
+                    state["bytes"] += n
             except OSError:
                 with lock:
-                    stats["errors"] += 1
+                    state["errors"] += 1
 
-    roots = [p for p in paths if p and os.path.isdir(p)]
+        def walk_dir(d):
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                with lock:
+                    state["errors"] += 1
+                return
+            with lock:
+                state["dirs"] += 1
+            for e in entries:
+                if stop.is_set():
+                    return
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name not in PREWARM_SKIP_DIRS:
+                            submit(walk_dir, e.path)
+                    elif e.is_file(follow_symlinks=False):
+                        if os.path.splitext(e.name)[1].lower() in PREWARM_EXTENSIONS:
+                            try:
+                                if e.stat(follow_symlinks=False).st_size <= PREWARM_MAX_FILE_BYTES:
+                                    submit(read_file, e.path)
+                            except OSError:
+                                with lock:
+                                    state["errors"] += 1
+                except OSError:
+                    with lock:
+                        state["errors"] += 1
+
+        t0 = time.monotonic()
+        submit(walk_dir, root)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not done.wait(timeout=remaining):
+            stop.set()
+            totals["timed_out"] = True
+        dt = max(time.monotonic() - t0, 1e-6)
+        for k in ("dirs", "files", "bytes", "errors"):
+            totals[k] += state[k]
+        log(f"   \u00b7 {os.path.basename(root.rstrip('/')) or root}: "
+            f"{state['files']} files, {state['bytes'] / (1 << 20):.0f} MB in {dt:.0f}s "
+            f"({state['files'] / dt:.0f} files/s)"
+            + (f", {state['errors']} unreadable" if state["errors"] else "")
+            + (" \u2014 CUT SHORT" if totals["timed_out"] else ""))
+
+    roots = [r for r in paths if r and os.path.isdir(r)]
     if not roots:
-        log("   · nothing to pre-warm")
+        log("   \u00b7 nothing to pre-warm")
         pool.shutdown(wait=False)
-        return stats
+        return totals
     t0 = time.monotonic()
-    for r in roots:
-        submit(walk_dir, r)
-    if not done.wait(timeout=timeout):
-        stats["timed_out"] = True
-        stop.set()
-        log(f"   ⚠ pre-warm hit its {timeout}s cap — launching with what is cached")
+    for root in roots:
+        if stop.is_set():
+            log(f"   \u00b7 {os.path.basename(root.rstrip('/'))}: skipped, out of budget")
+            continue
+        warm_root(root)
     pool.shutdown(wait=False)
     dt = max(time.monotonic() - t0, 1e-6)
-    mb = stats["bytes"] / (1 << 20)
-    log(f"   · warmed {stats['files']} files in {stats['dirs']} dirs · "
-        f"{mb:.0f} MB · {mb / dt:.0f} MB/s"
-        + (f" · {stats['errors']} unreadable" if stats["errors"] else ""))
-    return stats
+    if totals["timed_out"]:
+        log(f"   \u26a0 pre-warm hit its {timeout}s cap \u2014 launching with what is cached. "
+            f"Boot will still pay full price for whatever was missed; raise "
+            f"PREWARM_WORKERS (the rate scales with it) or drop unused packs.")
+    log(f"   \u00b7 total: {totals['files']} files in {totals['dirs']} dirs \u00b7 "
+        f"{totals['bytes'] / (1 << 20):.0f} MB \u00b7 {totals['files'] / dt:.0f} files/s")
+    return totals
 
 # ---- 05 Launch & tunnel -----------------------------------------------------
 COMFY_PROC = None
