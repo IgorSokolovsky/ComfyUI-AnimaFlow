@@ -295,6 +295,31 @@ Config lives at `ComfyUI/user/__manager/config.ini`, and `user/` is symlinked to
 the setting persists across runtimes. **Not changed here — it trades away functionality,
 so it's the owner's call.**
 
+### The browser pays the same tax (found 2026-12-17)
+
+A fast boot to an unusable page is not a fast start. With the server up on `:8188`, the
+**web UI took ~12 minutes and 98 MB to load**: individual `.mjs` files showing **7.3
+minutes** each in the network panel, dozens more still pending.
+
+Same root cause, different consumer. ComfyUI serves every custom node's `web/` directory
+straight off the `custom_nodes` symlink — off Drive — so the browser pays exactly the cold
+per-file latency the Python imports used to.
+
+This was self-inflicted. Web assets were **deliberately excluded** from
+`PREWARM_EXTENSIONS`, with the comment "served later, on demand, so warming them buys
+nothing for boot". True of boot, and wrong about the product — the metric moved, the
+experience didn't. `.js`, `.mjs`, `.css`, `.html`, `.svg`, `.woff`, `.woff2` are now
+warmed.
+
+Measured against the four repos available locally, that roughly doubles the file count of
+the `custom_nodes` root but adds only ~11 MB, so the warm-up should grow by seconds, not
+minutes, against ~12 minutes of browser time.
+
+Images stay out on purpose: they load after the module graph, don't block interactivity,
+and node packs carry doc/gallery images that would bloat the warm-up for nothing. The
+network panel showed scripts and stylesheets blocking, not images. Revisit only if a
+panel says otherwise.
+
 ### Where it stands
 
 Remaining: the pre-warm's 286s, now bounded by Drive's sublinear response to concurrency

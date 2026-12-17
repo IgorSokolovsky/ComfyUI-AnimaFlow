@@ -736,12 +736,31 @@ PREWARM_ENABLED = True
 PREWARM_WORKERS = 256
 PREWARM_TIMEOUT_S = 900          # never let a warm-up outlast the boot it speeds up
 PREWARM_MAX_FILE_BYTES = 64 << 20   # skip model weights; imports never read those
+# Two groups, and the second was MISSING until 2026-12-17.
+#
+# Python side: what the import machinery opens.
+#
+# Web side: ComfyUI serves every custom node's web/ directory straight off the
+# custom_nodes symlink -- i.e. off Drive -- so the BROWSER pays the same cold
+# per-file latency the imports used to. These were excluded at first, on the
+# reasoning that web assets are "served later, on demand, so warming them buys
+# nothing for boot". That was true of boot and wrong about the product: the
+# server reached :8188 in minutes while the UI took ~12 minutes and 98 MB to
+# load, with individual .mjs files showing 7.3 MINUTES in the network panel and
+# dozens still pending. A fast boot to an unusable page is not a fast start.
+#
+# Scripts, styles, markup and fonts only -- those are what the panel showed
+# blocked. Images are deliberately still out: they load after the module graph,
+# they do not block interactivity, and node packs carry doc/gallery images that
+# would bloat the warm-up for no gain. Revisit only if a network panel says so.
+#
 # Known limit: files inside *.dist-info / *.egg-info have NO extension
 # (METADATA, RECORD, WHEEL), so package metadata is not warmed. Plain imports
 # don't read it; entry-point lookups do. Left out until a measurement says it
 # matters, rather than guessed at.
 PREWARM_EXTENSIONS = {".py", ".pyc", ".so", ".pyd", ".json", ".yaml", ".yml",
-                      ".toml", ".cfg", ".ini", ".txt", ".pth"}
+                      ".toml", ".cfg", ".ini", ".txt", ".pth",
+                      ".js", ".mjs", ".css", ".html", ".svg", ".woff", ".woff2"}
 PREWARM_SKIP_DIRS = {".git", "node_modules", ".github", ".ipynb_checkpoints"}
 # Which Drive roots to warm, IN ORDER (see prewarm_drive: each is finished before
 # the next starts, so earlier entries win under the cap).
