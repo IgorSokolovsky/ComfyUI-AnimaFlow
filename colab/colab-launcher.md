@@ -736,16 +736,25 @@ PREWARM_SKIP_DIRS = {".git", "node_modules", ".github", ".ipynb_checkpoints"}
 # py_deps is therefore the obvious next question, and it is genuinely open: it
 # costs 270s to warm, and it clearly BUYS something (ComfyUI-RMBG, which pulls
 # hydra/omegaconf from there, went 233s cold -> 122s half-warm -> 32s fully warm).
-# Whether 270s of warming saves more than 270s of boot had not been measured.
+# SETTLED 2026-12-17 by running it both ways. Warming py_deps is worth it, and
+# not marginally -- dropping it was 2.25x WORSE overall:
 #
-# EXPERIMENT IN PROGRESS (2026-12-17): PY_DEPS is dropped below to find out.
-# The number to beat is the full-warm run: pre-warm 286s + boot 204s = 490s.
-# Expect the pre-warm to fall to ~16s and the boot to rise. The decision rule:
-#   boot under ~474s  -> dropping py_deps WINS, keep it out
-#   boot over  ~474s  -> warming it paid for itself, put PY_DEPS back
-# Watch ComfyUI-RMBG in the import table specifically: it is the pack that most
-# visibly depends on py_deps being warm, so it is the clearest single signal.
-PREWARM_PATHS = [CN_DIR]   # py_deps dropped: see the EXPERIMENT note above
+#              py_deps warmed    py_deps cold
+#   pre-warm        286s             17.3s
+#   boot            204s            1086s   (18m 06s)
+#   TOTAL           490s            1103s
+#
+# The 270s of warming buys back roughly 880s of boot. Per pack, warm -> cold:
+# Impact-Pack 0.7s -> 184.4s (x263), Crystools 6.1s -> 42.3s, RMBG 32.4s ->
+# 108.4s. Do not "optimise" py_deps out of this list again without re-running
+# that comparison; the intuition that 39000 files must be wasteful is wrong,
+# because the ones that matter are impossible to pick out ahead of time.
+#
+# The same table is also why ComfyUI-Manager is NOT a Drive problem: it was
+# 69.9s warm and 73.6s cold, flat, while everything around it moved by 10-260x.
+# Its cost is network and pip (five registry JSONs plus a pip install at
+# prestartup, every boot) and no amount of pre-warming will touch it.
+PREWARM_PATHS = [CN_DIR, PY_DEPS]   # both: see the measured comparison above
 # A dict, not a bare bool, so `sync_packs` can clear it without a global statement.
 _PREWARM_DONE = {}
 

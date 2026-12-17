@@ -220,14 +220,48 @@ Manager's 132s is **network and pip, not FUSE** — it fetches five registry JSO
 and runs a pip install at prestartup, every boot. Pre-warming cannot touch it. Manager's
 own `network_mode` / update-check settings are where that goes, not this launcher.
 
-### The open question: is warming `py_deps` worth it?
+### Settled: warming `py_deps` is worth it, by a wide margin
 
-It costs **270s** and it clearly buys something — RMBG, which pulls hydra/omegaconf from
-there, went 233s cold → 122s half-warm → **32.4s** fully warm. Whether 270s of warming
-saves more than 270s of boot has **not** been measured.
+Run both ways, same machine, same day:
 
-`PREWARM_PATHS` exists to settle that in one line: drop `PY_DEPS` from it, take one cold
-start, compare. If boot grows by less than ~250s, warming it was a net loss.
+| | py_deps warmed | py_deps cold |
+|---|---|---|
+| pre-warm | 286s | 17.3s |
+| boot | **204s** | **1086s** (18m 06s) |
+| total | **490s** | 1103s |
+
+270s of warming buys back ~880s of boot. Dropping it was **2.25× worse**. Per pack:
+
+| pack | warm | cold | |
+|---|---|---|---|
+| ComfyUI-Impact-Pack | 0.7s | **184.4s** | ×263 |
+| ComfyUI-Crystools | 6.1s | 42.3s | ×7 |
+| ComfyUI-RMBG | 32.4s | 108.4s | ×3 |
+| ComfyUI-Manager | 69.9s | 73.6s | ×1 |
+| ComfyUI-AnimaFlow | 0.2s | 0.2s | ×1 |
+
+The prediction going in was "boot rises to 5–7 minutes". It rose to **18**. The intuition
+that 39000 files must contain mostly waste is wrong in a way worth naming: the files that
+matter cannot be picked out ahead of time, and the ones that look optional (Impact-Pack
+was 0.7s and looked like it depended on nothing) are the ones that collapse.
+
+**Don't drop `PY_DEPS` from `PREWARM_PATHS` again without re-running this comparison.**
+
+That same table also settles ComfyUI-Manager: 69.9s warm, 73.6s cold — **flat**, while
+everything around it moved by 10–260×. Manager is not a Drive problem. It is network and
+pip, and pre-warming will never touch it.
+
+### Where it stands
+
+| | original | now |
+|---|---|---|
+| bootstrap | ~4m 37s | **~80s** |
+| launch (pre-warm + boot) | ~33 min | **~8m 10s** |
+| **cold start, end to end** | **~37 min** | **~9m 30s** |
+
+Remaining, in order of size: ComfyUI-Manager's ~132s (network + pip, its own settings),
+and the pre-warm's 286s, which is now bounded by Drive's sublinear response to concurrency
+rather than by anything in this launcher.
 
 ## Suggested order
 
