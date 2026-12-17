@@ -423,6 +423,14 @@ def install_comfy_requirements(force, log):
         log(f"   · restoring non-media parts: {', '.join(core)}")
         with timed("pip: workflow-templates core + json", log):
             _run(base + core, log)
+        # pip prints a red ERROR block here listing the seven media packages as
+        # "not installed". That IS this feature working -- the dependency graph is
+        # deliberately incomplete -- and the install itself succeeds. Said out loud
+        # because an unexplained ERROR in a boot log is where people stop reading.
+        # Not suppressed with --no-warn-conflicts: that would also hide a REAL
+        # conflict in this same call.
+        log("   · note: pip reports the 7 media packages as missing. Expected — "
+            "that is the skip working, not a failure.")
     else:
         log("   ⚠ couldn't pin core/json — falling back to the stock templates install")
         with timed("pip: workflow-templates (stock fallback)", log):

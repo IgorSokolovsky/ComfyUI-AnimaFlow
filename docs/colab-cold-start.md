@@ -15,8 +15,27 @@ not from reading code — an earlier round of code-reading ranked the causes wro
 
 The 109 MB clone, which looked like an obvious target, is **7.5 seconds**. Don't touch it.
 
-`pip` is already addressed: 659 MB of the ~858 MB it installed was workflow-template
-*media*, now skipped (`SKIP_TEMPLATE_MEDIA`), and `PIP_CACHE` moved off Drive.
+`pip` is **fixed and measured** (cold start, 2026-12-17):
+
+| pip step | before | after |
+|---|---|---|
+| main requirements pass | 4m 28s | **51.1s** |
+| `workflow-templates --no-deps` | — | 0.9s |
+| `core` + `json` | — | 2.2s |
+| **total** | **268s** | **54.2s** |
+
+Bootstrap overall: ~4m 37s → **~66s**. 659 MB of workflow-template *media* no longer
+installed (`SKIP_TEMPLATE_MEDIA`), and `PIP_CACHE` off Drive.
+
+The cache move is settled beyond argument by the same log: wheels came off PyPI at
+**159–194 MB/s**, against ~3.2 MB/s reading our own cache back over Drive FUSE. A
+"cache" on Drive was costing roughly fifty times what it saved.
+
+Expected noise: pip prints an `ERROR:` block listing the seven media packages as not
+installed. The dependency graph is deliberately incomplete; the install succeeds. The
+launcher logs a line saying so, rather than suppressing it with `--no-warn-conflicts`,
+which would also hide a real conflict. Anything else in the session that runs pip
+(ComfyUI-Manager's prestartup, a node pack install) will print the same block.
 
 Everything left is the boot.
 
