@@ -22,7 +22,7 @@ The blocks below are the same cells, for reading or copying piecemeal.
 | # | Cell | Contains |
 |---|---|---|
 | 1 | [Drive mount](#cell-1) | — |
-| 2 | [Backend](#cell-2) | defaults (seed for launcher_config.json on first run), config load / merge / save, shell helper: stream a command's output to a log callback, 01 Environment, 02 Node packs, 03 Extra pip, 04 Models, 05 Launch & tunnel, 06 Server log |
+| 2 | [Backend](#cell-2) | defaults (seed for launcher_config.json on first run), config load / merge / save, step timing, ComfyUI requirements: skip the workflow-template media, shell helper: stream a command's output to a log callback, 01 Environment, 02 Node packs, 03 Extra pip, 04 Models, 05 Launch & tunnel, 06 Server log |
 | 3 | [Control panel](#cell-3) | 01 Environment, 02 Node packs, 03 Extra pip, 04 Models, 05 Launch & tunnel, 06 Server log, 07 Config, assemble |
 
 **Paste each cell below into its own Colab cell, in order.** They are not interchangeable: later cells use names earlier ones define, and cells shown as one block must stay one block.
@@ -66,6 +66,8 @@ Sections inside this cell:
 
 - `defaults (seed for launcher_config.json on first run)`
 - `config load / merge / save`
+- `step timing`
+- `ComfyUI requirements: skip the workflow-template media`
 - `shell helper: stream a command's output to a log callback`
 - `01 Environment`
 - `02 Node packs`
@@ -76,11 +78,18 @@ Sections inside this cell:
 
 ```python
 #@title 🔧 Launcher backend (run once) { display-mode: "form" }
-import os, sys, json, copy, shutil, subprocess, time, signal, socket
+import os, sys, json, copy, shutil, subprocess, time, signal, socket, contextlib, re
 
 CONFIG_PATH = os.path.join(GDRIVE_BASE, 'launcher_config.json')
 CN_DIR      = os.path.join(GDRIVE_BASE, 'custom_nodes')
-PIP_CACHE   = os.path.join(GDRIVE_BASE, 'pip_cache')
+# Local, NOT Drive (changed 2026-12-17 after measuring). A Drive cache saves a
+# PyPI download and charges a FUSE read instead -- and the read is the slower of
+# the two: the cached pass moved ~858 MB in 4m28s, about 3.2 MB/s, where Colab's
+# link to PyPI is an order of magnitude quicker. /content is wiped each runtime,
+# so this cache only helps WITHIN a session (a retry, a Force reinstall), which
+# is exactly when it costs nothing. Flip back to the Drive path if a measured
+# cold start ever says otherwise -- the timing line is the evidence either way.
+PIP_CACHE   = '/content/pip_cache'
 LOG_PATH    = '/content/comfy.log'
 PIP         = [sys.executable, '-m', 'pip']
 SYMLINKS    = ['models', 'custom_nodes', 'input', 'output', 'user', 'my_workflows']
@@ -237,6 +246,187 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2)
     os.replace(tmp, CONFIG_PATH)   # atomic — never leaves a half-written file
 
+# ---- step timing ------------------------------------------------------------
+# A Colab cold start is dominated by costs that are easy to mis-attribute: a
+# 109 MB ComfyUI clone, a pip pass, and thousands of small Drive/FUSE reads at
+# node-import time. Reading the code tells you which steps EXIST, never which
+# one costs the minutes -- so every expensive step is measured, printed inline,
+# and appended to Drive. One cold start then answers the question, and the same
+# file is the before/after evidence for any boot-time change.
+TIMINGS_PATH = os.path.join(GDRIVE_BASE, "launcher_timings.jsonl")
+_TIMINGS = []          # [(label, seconds)] for this runtime, across button presses
+
+def _fmt_dur(s):
+    return f"{s:.1f}s" if s < 60 else f"{int(s // 60)}m {int(s % 60):02d}s"
+
+@contextlib.contextmanager
+def timed(label, log):
+    """Measure a step, log it inline, and remember it for `timing_summary`.
+    The record is written in `finally`, so a step that RAISES still reports what
+    it cost -- a step that dies slowly is exactly the one worth seeing."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        dt = time.monotonic() - t0
+        _TIMINGS.append((label, dt))
+        log(f"   \u23f1 {label} \u2014 {_fmt_dur(dt)}")
+
+def timing_summary(log, note=""):
+    """Everything measured this runtime, slowest first. Also appends one line to
+    TIMINGS_PATH (Drive, so it outlives the runtime) -- that file is how a change
+    gets proved faster rather than assumed faster. Never raises: a failed write
+    must not take the launch down with it."""
+    if not _TIMINGS:
+        return
+    total = sum(d for _, d in _TIMINGS)
+    width = max(len(l) for l, _ in _TIMINGS)
+    log("")
+    log(f"\u23f1 Cold-start breakdown \u2014 total measured {_fmt_dur(total)}")
+    for label, dt in sorted(_TIMINGS, key=lambda x: -x[1]):
+        share = (dt / total * 100) if total else 0.0
+        log(f"   {label.ljust(width)}  {_fmt_dur(dt).rjust(8)}  {share:4.1f}%")
+    try:
+        with open(TIMINGS_PATH, "a") as f:
+            f.write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "note": note,
+                                "total_s": round(total, 1),
+                                "steps": [[l, round(d, 1)] for l, d in _TIMINGS]}) + "\n")
+    except Exception as e:
+        log(f"   (couldn't append to {TIMINGS_PATH}: {e})")
+
+_IMPORT_TIMES_RE = re.compile(r"^\s*([0-9.]+) seconds(?: \(IMPORT FAILED\))?:\s*(.+)$")
+
+def report_node_import_times(log, top=12):
+    """ComfyUI prints its own 'Import times for custom nodes:' table at the end of
+    boot. On Colab that table IS the Drive/FUSE evidence: custom_nodes is a symlink
+    to Drive, so a slow import there is a slow READ, not slow Python. Re-surface the
+    worst offenders instead of leaving them buried mid-log."""
+    try:
+        lines = open(LOG_PATH).read().splitlines()
+        start = max(i for i, l in enumerate(lines) if "Import times for custom nodes" in l)
+    except Exception:
+        return                      # no log, or ComfyUI never got that far
+    rows = []
+    for l in lines[start + 1:]:
+        m = _IMPORT_TIMES_RE.match(l)
+        if not m:
+            break                   # the table ends at the first non-matching line
+        rows.append((float(m.group(1)), m.group(2).strip()))
+    if not rows:
+        return
+    total = sum(s for s, _ in rows)
+    rows.sort(reverse=True)
+    log("")
+    log(f"\u23f1 Custom-node imports \u2014 {len(rows)} nodes, {_fmt_dur(total)} total")
+    for secs, path in rows[:top]:
+        log(f"   {_fmt_dur(secs).rjust(8)}  {os.path.basename(path.rstrip('/')) or path}")
+    if len(rows) > top:
+        rest = total - sum(s for s, _ in rows[:top])
+        log(f"   \u2026 {len(rows) - top} more, {_fmt_dur(rest)} between them")
+
+# ---- ComfyUI requirements: skip the workflow-template media -----------------
+# Measured 2026-12-17: one pip pass was 4m28s of a 4m37s bootstrap (96%), and
+# 659 MB of the ~858 MB it installed was workflow-template MEDIA -- example
+# images and videos for the templates browser, nothing ComfyUI needs to run.
+# `comfyui-workflow-templates` requires its seven media packages
+# UNCONDITIONALLY (they are published as extras too, which is the only reason
+# skipping them is possible at all), so the one way past them is to install that
+# package with --no-deps and put its two non-media parts (core + json) back.
+# Cost: the templates browser loses its thumbnails/previews.
+# Set to False for a stock install.
+SKIP_TEMPLATE_MEDIA = True
+_TEMPLATES_PKG = "comfyui-workflow-templates"
+
+def _split_templates_requirement(req_text):
+    """requirements.txt text -> (text with the workflow-templates line REMOVED,
+    that line). `(text, None)` when the line isn't there at all -- a ComfyUI that
+    doesn't ship templates, or one that renamed the package -- so the caller falls
+    back to a stock install instead of guessing."""
+    kept, found = [], None
+    for line in req_text.splitlines():
+        head = re.split(r"[=<>!~\[;# ]", line.strip(), 1)[0].strip().lower().replace("_", "-")
+        if head == _TEMPLATES_PKG:
+            found = line.strip()
+        else:
+            kept.append(line)
+    return "\n".join(kept) + "\n", found
+
+def _templates_core_requirements(log):
+    """The non-media parts the meta package pins (core + json), read from the
+    metadata of the copy just installed -- so a ComfyUI version bump carries the
+    right pins automatically instead of them being hardcoded here and rotting.
+    `None` if the metadata can't be read, which makes the caller fall back to a
+    stock install rather than leave ComfyUI with half a templates package."""
+    try:
+        import importlib, importlib.metadata as md
+        importlib.invalidate_caches()
+        reqs = md.distribution(_TEMPLATES_PKG).requires or []
+    except Exception as e:
+        log(f"   · couldn't read {_TEMPLATES_PKG} metadata ({e})")
+        return None
+    out = []
+    for r in reqs:
+        if ";" in r:                 # an `extra == ...` variant of a pin already listed
+            continue
+        base = r.strip()
+        low = base.lower()
+        if "-core" in low or "-json" in low:
+            out.append(base)
+    return out or None
+
+def install_comfy_requirements(force, log):
+    """ComfyUI's own requirements.txt, minus 659 MB of template media when
+    SKIP_TEMPLATE_MEDIA is on. Every failure path falls back to the stock install:
+    a slow boot is a far better outcome than a subtly incomplete one."""
+    req_path = os.path.join(COMFY_PATH, "requirements.txt")
+    base = PIP + ["install", "--cache-dir", PIP_CACHE] + (["--force-reinstall"] if force else [])
+
+    def _stock(label):
+        with timed(label, log):
+            _run(base + ["-r", req_path], log)
+
+    if not SKIP_TEMPLATE_MEDIA:
+        _stock("pip: ComfyUI requirements (stock, media included)")
+        return
+    try:
+        filtered, tmpl_line = _split_templates_requirement(open(req_path).read())
+    except Exception as e:
+        log(f"   · couldn't read requirements.txt ({e})")
+        _stock("pip: ComfyUI requirements")
+        return
+    if tmpl_line is None:
+        log(f"   · no {_TEMPLATES_PKG} pin in requirements.txt — installing stock")
+        _stock("pip: ComfyUI requirements")
+        return
+
+    try:
+        # tempfile, not a hardcoded /content path: this helper must never be the
+        # reason a bootstrap dies, and an unwritable path would otherwise raise
+        # straight through the caller.
+        import tempfile
+        fd, tmp_req = tempfile.mkstemp(prefix="comfy_reqs_no_templates_", suffix=".txt")
+        with os.fdopen(fd, "w") as f:
+            f.write(filtered)
+    except Exception as e:
+        log(f"   · couldn't stage a filtered requirements file ({e})")
+        _stock("pip: ComfyUI requirements")
+        return
+    log(f"   · skipping workflow-template media (~659 MB) · keeping {tmpl_line}")
+    with timed("pip: ComfyUI requirements (no template media)", log):
+        _run(base + ["-r", tmp_req], log)
+    with timed("pip: workflow-templates (--no-deps)", log):
+        _run(base + ["--no-deps", tmpl_line], log)
+    core = _templates_core_requirements(log)
+    if core:
+        log(f"   · restoring non-media parts: {', '.join(core)}")
+        with timed("pip: workflow-templates core + json", log):
+            _run(base + core, log)
+    else:
+        log("   ⚠ couldn't pin core/json — falling back to the stock templates install")
+        with timed("pip: workflow-templates (stock fallback)", log):
+            _run(base + [tmpl_line], log)
+
 # ---- shell helper: stream a command's output to a log callback --------------
 def _run(cmd, log, cwd=None, extra_env=None):
     # git/pip/wget block-buffer when their stdout is a pipe (not a TTY), so
@@ -263,8 +453,9 @@ def _install_reqs(path, log):
     req = os.path.join(path, "requirements.txt")
     if os.path.exists(req):
         log("   · installing requirements…")
-        _run(PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS, "-r", req],
-             log, extra_env=_pydeps_env())
+        with timed(f"pip: {os.path.basename(path.rstrip('/'))} requirements → Drive deps", log):
+            _run(PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS, "-r", req],
+                 log, extra_env=_pydeps_env())
     else:
         log("   · no requirements.txt")
 
@@ -328,26 +519,27 @@ def bootstrap_env(force, log, ref=""):
     if not os.path.exists(COMFY_PATH):
         log("▸ cloning ComfyUI…")
         # full clone (no --depth): a shallow one has no tags to check out
-        _run(["git", "clone", "https://github.com/Comfy-Org/ComfyUI.git", COMFY_PATH], log)
-        checkout_comfy(ref, log)
+        with timed("clone ComfyUI (109 MB, full history)", log):
+            _run(["git", "clone", "https://github.com/Comfy-Org/ComfyUI.git", COMFY_PATH], log)
+        with timed("checkout ComfyUI", log):
+            checkout_comfy(ref, log)
     else:
         log("▸ git fetch ComfyUI")
-        checkout_comfy(ref, log)
+        with timed("fetch + checkout ComfyUI", log):
+            checkout_comfy(ref, log)
 
     log("▸ pip install ComfyUI requirements" + ("  (--force-reinstall)" if force else ""))
-    cmd = PIP + ["install", "--cache-dir", PIP_CACHE]
-    if force:
-        cmd.append("--force-reinstall")
-    cmd += ["-r", os.path.join(COMFY_PATH, "requirements.txt")]
-    _run(cmd, log)
+    install_comfy_requirements(force, log)
 
     log("▸ symlinking Drive folders")
-    link_drive_folders(log)
+    with timed("symlink Drive folders", log):
+        link_drive_folders(log)
 
     mgr = os.path.join(CN_DIR, "ComfyUI-Manager")
     if not os.path.exists(mgr):
         log("▸ installing ComfyUI-Manager")
-        _run(["git", "clone", "https://github.com/ltdrdata/ComfyUI-Manager.git", mgr], log)
+        with timed("clone ComfyUI-Manager", log):
+            _run(["git", "clone", "https://github.com/ltdrdata/ComfyUI-Manager.git", mgr], log)
     else:
         log("▸ ComfyUI-Manager present")
 
@@ -358,6 +550,7 @@ def bootstrap_env(force, log, ref=""):
     except Exception as e:
         log(f"torch check skipped: {e}")
     log("✔ Environment ready.")
+    timing_summary(log, note="environment")
 
 # ---- 02 Node packs ----------------------------------------------------------
 def sync_packs(cfg, log):
@@ -373,7 +566,9 @@ def sync_packs(cfg, log):
         log(f"▸ {name}")
         if not os.path.exists(path):
             log("   · cloning…")
-            if _run(["git", "clone", url, path], log) != 0:
+            with timed(f"clone pack {name}", log):
+                rc_clone = _run(["git", "clone", url, path], log)
+            if rc_clone != 0:
                 log("   ✗ clone failed"); continue
             _install_reqs(path, log); installed += 1
             continue
@@ -389,6 +584,7 @@ def sync_packs(cfg, log):
         if before != after or mode == "force":
             _install_reqs(path, log); installed += 1
     log(f"✔ Done · {installed} pack(s) touched requirements.")
+    timing_summary(log, note="packs")
 
 def install_all_reqs(cfg, log, force=False):
     """Install requirements.txt for every enabled pack in ONE pip pass → Drive deps.
@@ -476,7 +672,8 @@ def download_models(cfg, log):
         os.makedirs(dest_dir, exist_ok=True)
         fpath = os.path.join(dest_dir, m["file"])
         log(f"▸ {m['file']}")
-        rc = _run(["wget", "--progress=dot:giga", "-O", fpath, m["url"]], log)
+        with timed(f"download {m['file']} (wget, single stream)", log):
+            rc = _run(["wget", "--progress=dot:giga", "-O", fpath, m["url"]], log)
         if rc == 0 and os.path.getsize(fpath) > 0:
             log("   · saved to Drive")
         else:
@@ -484,6 +681,7 @@ def download_models(cfg, log):
             if os.path.exists(fpath) and os.path.getsize(fpath) == 0:
                 os.remove(fpath)   # don't leave a 0-byte file that masks the missing model
     log("✔ Models ready.")
+    timing_summary(log, note="models")
 
 # ---- 05 Launch & tunnel -----------------------------------------------------
 COMFY_PROC = None
@@ -559,10 +757,19 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
     the duration of the boot (can't click Stop mid-boot); that's the Colab trade-off,
     and streaming the boot log is worth more here. 30-min deadline covers a cold
     start of a big node set (~13 min); on timeout we leave it running (never lock
-    out Stop) rather than dropping to a dead 'error' state."""
+    out Stop) rather than dropping to a dead 'error' state -- and a later Launch
+    will attach a tunnel to it (see `ensure_tunnel`) instead of needing a restart."""
     global COMFY_PROC, TUNNEL
     if comfy_running():
-        log("Already running."); return
+        log("Already running.")
+        if _port_open(8188):
+            # The whole point of the split above: attach a tunnel to the server
+            # that is already up, rather than returning and stranding it.
+            ensure_tunnel(token, log, set_url)
+            set_status("running")
+        else:
+            log("  (process alive but :8188 isn't answering yet — still booting)")
+        return
     # Pre-flight: comfy_running() only sees OUR handle, so a server orphaned by a
     # previous Launch (or by re-running the backend cell) is invisible to it and would
     # make ComfyUI exit on "Port 8188 is already in use". Clear it before starting.
@@ -585,6 +792,10 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
         # unknown version makes ComfyUI exit early, which shows up as "exited early".
         argv += ["--front-end-version", frontend]
         log(f"   · frontend override: {frontend}")
+    # Timed by hand rather than with `timed`: the readiness wait below is a loop
+    # with three exits (ready / exited early / 30-min timeout), and each one wants
+    # its own label. A context manager would collapse them into one number.
+    _boot_t0 = time.monotonic()
     COMFY_PROC = subprocess.Popen(
         argv,
         cwd=COMFY_PATH, stdout=logf, stderr=subprocess.STDOUT,
@@ -603,7 +814,10 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
                 if COMFY_PROC.poll() is not None:
                     for rest in reader:
                         log(rest.rstrip())
+                    _TIMINGS.append(("ComfyUI boot (exited early)", time.monotonic() - _boot_t0))
                     log("✗ ComfyUI exited early — see § Server log.")
+                    report_node_import_times(log)
+                    timing_summary(log, note="launch-failed")
                     set_status("error"); return
                 time.sleep(0.3)
             now = time.time()
@@ -611,13 +825,42 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
                 next_check = now + 2
                 if _port_open(8188):
                     ready = True; break
+    if not ready and _port_open(8188):
+        # It crossed the deadline while still coming up fine. One last look costs
+        # nothing and saves a 30-minute restart.
+        ready = True
+        log("  :8188 answered right at the deadline — continuing rather than giving up")
     if not ready:
+        _TIMINGS.append(("ComfyUI boot (timed out at 30 min)", time.monotonic() - _boot_t0))
+        report_node_import_times(log)
+        timing_summary(log, note="launch-timeout")
         log("⚠ :8188 not up after 30 min — leaving ComfyUI running (Stop enabled). "
-            "Check § Server log, or Restart.")
+            "Check § Server log. If it comes up on its own, press Launch again: that "
+            "now attaches a tunnel to the running server instead of restarting it.")
         set_status("running" if comfy_running() else "error")
         return
-    log("  server up on :8188")
+    _boot_dt = time.monotonic() - _boot_t0
+    _TIMINGS.append(("ComfyUI boot → :8188 (imports nodes from Drive)", _boot_dt))
+    log(f"  server up on :8188  ⏱ {_fmt_dur(_boot_dt)}")
+    report_node_import_times(log)
 
+    ensure_tunnel(token, log, set_url)
+    timing_summary(log, note="launch")
+    set_status("running")
+
+
+def ensure_tunnel(token, log, set_url):
+    """Open a pinggy tunnel to :8188.
+
+    Split out of `launch_comfy` so an ALREADY-RUNNING server can still be given
+    one. It used to live inline, AFTER the readiness wait and after the early
+    `if comfy_running(): return` -- so a boot that outran the launcher's deadline
+    (measured 2026-12-17: a 33-minute cold start against a 30-minute deadline)
+    left a perfectly good server on :8188 with no tunnel and no way to attach one.
+    Pressing Launch just said "Already running." and returned, above this code.
+    The only way out was Stop and another full boot.
+    """
+    global TUNNEL
     try:
         import pinggy
     except Exception:
@@ -657,7 +900,6 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
             log("  → a stale tunnel still holds this token. Close it under Active Tunnels "
                 "at https://dashboard.pinggy.io, or clear the token field to get a free "
                 "random URL for this session.")
-    set_status("running")
 
 def _kill_tunnel(log):
     global TUNNEL
