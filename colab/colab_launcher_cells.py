@@ -545,6 +545,7 @@ def sync_packs(cfg, log):
         if before != after or mode == "force":
             _install_reqs(path, log); installed += 1
     log(f"✔ Done · {installed} pack(s) touched requirements.")
+    _PREWARM_DONE.clear()   # new/updated pack files are cold again
     timing_summary(log, note="packs")
 
 def install_all_reqs(cfg, log, force=False):
@@ -644,6 +645,138 @@ def download_models(cfg, log):
     log("✔ Models ready.")
     timing_summary(log, note="models")
 
+# ---- cold-start pre-warm ----------------------------------------------------
+# THE fix for a 33-minute cold start, and the reason it is a pre-warm rather than
+# a copy to local disk: measured 2026-12-17, the SAME files on the SAME Drive
+# mount import in 9.7s warm and 1964.8s cold. was-node-suite reports its own
+# `749 nodes from 731 modules` as 684538 ms cold and 2496 ms warm -- 937 ms per
+# module against 3.4 ms. Nothing has to MOVE for that cost to vanish; the bytes
+# only have to arrive once. See docs/colab-cold-start.md for the full table.
+#
+# The cost is per-file LATENCY, not bandwidth, which is the whole reason
+# concurrency helps: ComfyUI's imports pay the round trip 731 times IN A ROW.
+# The directory walk is parallel too, deliberately -- a serial os.walk over Drive
+# is itself thousands of round trips and would hand back much of the win.
+PREWARM_ENABLED = True
+PREWARM_WORKERS = 64
+PREWARM_TIMEOUT_S = 600          # never let a warm-up outlast the boot it speeds up
+PREWARM_MAX_FILE_BYTES = 64 << 20   # skip model weights; imports never read those
+# Only what the import machinery actually opens. Web assets (.js/.css) are served
+# later, on demand, so warming them would buy nothing for boot time. __pycache__
+# is deliberately NOT skipped: Python reads .pyc in preference to .py, so leaving
+# it cold would leave the import path cold.
+# Known limit: files inside *.dist-info / *.egg-info have NO extension
+# (METADATA, RECORD, WHEEL), so package metadata is not warmed. Plain imports
+# don't read it; entry-point lookups do. Left out until a measurement says it
+# matters, rather than guessed at.
+PREWARM_EXTENSIONS = {".py", ".pyc", ".so", ".pyd", ".json", ".yaml", ".yml",
+                      ".toml", ".cfg", ".ini", ".txt", ".pth"}
+PREWARM_SKIP_DIRS = {".git", "node_modules", ".github", ".ipynb_checkpoints"}
+# A dict, not a bare bool, so `sync_packs` can clear it without a global statement.
+_PREWARM_DONE = {}
+
+def prewarm_drive(paths, log, workers=PREWARM_WORKERS, timeout=PREWARM_TIMEOUT_S):
+    """Read every import-relevant file under `paths` once, concurrently, so the
+    imports that follow hit a warm cache instead of a cold Drive round trip.
+
+    Reads and discards; it changes nothing on disk. Never raises -- a pre-warm
+    that fails must cost time and nothing else, so every error is counted and the
+    launch carries on. Returns a stats dict (also used by the tests).
+    """
+    import concurrent.futures, threading
+    stats = {"dirs": 0, "files": 0, "bytes": 0, "errors": 0, "timed_out": False}
+    lock = threading.Lock()
+    done = threading.Event()
+    stop = threading.Event()
+    outstanding = 0
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+
+    def submit(fn, arg):
+        # Counted BEFORE the task is queued, and decremented in the task's own
+        # `finally` AFTER it has queued its children -- so `outstanding` can never
+        # hit zero while work remains, and `done` is never set early.
+        nonlocal outstanding
+        with lock:
+            outstanding += 1
+        def run():
+            nonlocal outstanding
+            try:
+                if not stop.is_set():
+                    fn(arg)
+            except Exception:
+                with lock:
+                    stats["errors"] += 1
+            finally:
+                with lock:
+                    outstanding -= 1
+                    if outstanding == 0:
+                        done.set()
+        pool.submit(run)
+
+    def read_file(path):
+        try:
+            with open(path, "rb") as f:
+                n = 0
+                while not stop.is_set():
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    n += len(chunk)
+            with lock:
+                stats["files"] += 1
+                stats["bytes"] += n
+        except OSError:
+            with lock:
+                stats["errors"] += 1
+
+    def walk_dir(d):
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            with lock:
+                stats["errors"] += 1
+            return
+        with lock:
+            stats["dirs"] += 1
+        for e in entries:
+            if stop.is_set():
+                return
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if e.name not in PREWARM_SKIP_DIRS:
+                        submit(walk_dir, e.path)
+                elif e.is_file(follow_symlinks=False):
+                    if os.path.splitext(e.name)[1].lower() in PREWARM_EXTENSIONS:
+                        try:
+                            if e.stat(follow_symlinks=False).st_size <= PREWARM_MAX_FILE_BYTES:
+                                submit(read_file, e.path)
+                        except OSError:
+                            with lock:
+                                stats["errors"] += 1
+            except OSError:
+                with lock:
+                    stats["errors"] += 1
+
+    roots = [p for p in paths if p and os.path.isdir(p)]
+    if not roots:
+        log("   · nothing to pre-warm")
+        pool.shutdown(wait=False)
+        return stats
+    t0 = time.monotonic()
+    for r in roots:
+        submit(walk_dir, r)
+    if not done.wait(timeout=timeout):
+        stats["timed_out"] = True
+        stop.set()
+        log(f"   ⚠ pre-warm hit its {timeout}s cap — launching with what is cached")
+    pool.shutdown(wait=False)
+    dt = max(time.monotonic() - t0, 1e-6)
+    mb = stats["bytes"] / (1 << 20)
+    log(f"   · warmed {stats['files']} files in {stats['dirs']} dirs · "
+        f"{mb:.0f} MB · {mb / dt:.0f} MB/s"
+        + (f" · {stats['errors']} unreadable" if stats["errors"] else ""))
+    return stats
+
 # ---- 05 Launch & tunnel -----------------------------------------------------
 COMFY_PROC = None
 TUNNEL = None
@@ -740,6 +873,14 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
             log("✗ cannot start: :8188 is still in use.")
             set_status("error"); return
     set_status("starting")
+    if PREWARM_ENABLED and not _PREWARM_DONE.get("done"):
+        # Once per runtime: a second Launch finds the cache already warm, and
+        # re-reading gigabytes to prove it would be pure cost. `sync_packs` clears
+        # this so a newly added pack still gets warmed.
+        log("▸ pre-warming Drive (custom_nodes + py_deps)…")
+        with timed("pre-warm Drive cache", log):
+            prewarm_drive([CN_DIR, PY_DEPS], log)
+        _PREWARM_DONE["done"] = True
     log("▸ starting ComfyUI…")
     # -u + PYTHONUNBUFFERED so ComfyUI flushes to the log file promptly.
     # No PYTHONPATH on purpose: ComfyUI picks up PY_DEPS via the .pth file, which

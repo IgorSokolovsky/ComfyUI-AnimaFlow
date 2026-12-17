@@ -1,6 +1,6 @@
 # Colab cold start — measurements and the staging plan
 
-Status: **diagnosis complete, fix not built.** Measured 2026-12-17 on an L4 runtime.
+Status: **diagnosed, pre-warm built, awaiting a measured cold start.** L4 runtime, 2026-12-17.
 Numbers come from the launcher's own `⏱` instrumentation and ComfyUI's import table,
 not from reading code — an earlier round of code-reading ranked the causes wrong.
 
@@ -76,10 +76,25 @@ wins, whether or not the files end up on local disk.
 
 ## Options
 
-### A. Pre-warm the cache in parallel (recommended first)
-Before launching, read every file under `custom_nodes` (and `py_deps`) with high
-concurrency — e.g. a pool of workers doing `cat > /dev/null`, or `tar cf /dev/null`.
-Latency-bound work parallelises almost linearly; the imports then hit a warm cache.
+### A. Pre-warm the cache in parallel — **BUILT**
+`prewarm_drive()` in the launcher, run once per runtime immediately before ComfyUI
+starts. Reads every import-relevant file under `custom_nodes` and `py_deps` with 64
+workers and discards the bytes; the imports then hit a warm cache.
+
+The **directory walk is parallel too**, which is the part that is easy to get wrong: a
+serial `os.walk` over Drive is itself thousands of round trips and would hand back much
+of the win. Workers list a directory and queue its children onto the same pool; no task
+ever waits on another's future, so a saturated pool cannot deadlock.
+
+Scoped deliberately: only extensions the import machinery opens (`.py`, `.pyc`, `.so`,
+`.json`, …). Web assets are served later on demand, so warming them buys nothing for boot.
+`__pycache__` is **not** skipped — Python prefers `.pyc`, so skipping it would leave the
+real import path cold. Files over 64 MB are skipped (model weights are never imported),
+and `.git`/`node_modules` are not descended into. A 600s cap and a fully non-raising error
+path mean a bad warm-up costs time and nothing else.
+
+Known limit: files inside `*.dist-info` have no extension, so package metadata is not
+warmed. Plain imports don't read it; entry-point lookups do. Left out until measured.
 
 - **Keeps the current layout.** `custom_nodes` stays a symlink to Drive, so pack-local
   writes (WAS's `was_suite_settings.json`, anything a pack stores beside itself) still
@@ -119,7 +134,9 @@ Drive `custom_nodes` folder.
 ## Suggested order
 
 1. **C** — free, if the packs genuinely aren't wanted.
-2. **A** — non-invasive, preserves today's semantics, one measured cold start proves it.
+2. **A** — built; one measured cold start says whether it lands near the ~25s warm floor
+   or whether Drive throttles the concurrency. If it throttles, raising
+   `PREWARM_WORKERS` is the first dial, since the work is latency-bound, not bandwidth-bound.
 3. **B** — only if A falls short, since it trades away pack-local persistence.
 
 Re-measure after each with the `⏱ Cold-start breakdown`; `launcher_timings.jsonl` on
