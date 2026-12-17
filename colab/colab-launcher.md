@@ -736,9 +736,16 @@ PREWARM_SKIP_DIRS = {".git", "node_modules", ".github", ".ipynb_checkpoints"}
 # py_deps is therefore the obvious next question, and it is genuinely open: it
 # costs 270s to warm, and it clearly BUYS something (ComfyUI-RMBG, which pulls
 # hydra/omegaconf from there, went 233s cold -> 122s half-warm -> 32s fully warm).
-# Whether 270s of warming saves more than 270s of boot has not been measured.
-# Drop PY_DEPS from this list to run that experiment; it is one line either way.
-PREWARM_PATHS = [CN_DIR, PY_DEPS]   # custom_nodes first: it is what boots
+# Whether 270s of warming saves more than 270s of boot had not been measured.
+#
+# EXPERIMENT IN PROGRESS (2026-12-17): PY_DEPS is dropped below to find out.
+# The number to beat is the full-warm run: pre-warm 286s + boot 204s = 490s.
+# Expect the pre-warm to fall to ~16s and the boot to rise. The decision rule:
+#   boot under ~474s  -> dropping py_deps WINS, keep it out
+#   boot over  ~474s  -> warming it paid for itself, put PY_DEPS back
+# Watch ComfyUI-RMBG in the import table specifically: it is the pack that most
+# visibly depends on py_deps being warm, so it is the clearest single signal.
+PREWARM_PATHS = [CN_DIR]   # py_deps dropped: see the EXPERIMENT note above
 # A dict, not a bare bool, so `sync_packs` can clear it without a global statement.
 _PREWARM_DONE = {}
 
@@ -965,7 +972,8 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
         # Once per runtime: a second Launch finds the cache already warm, and
         # re-reading gigabytes to prove it would be pure cost. `sync_packs` clears
         # this so a newly added pack still gets warmed.
-        log("▸ pre-warming Drive (custom_nodes + py_deps)…")
+        log("▸ pre-warming Drive: " + ", ".join(
+            os.path.basename(x.rstrip("/")) or x for x in PREWARM_PATHS) + "…")
         with timed("pre-warm Drive cache", log):
             prewarm_drive(PREWARM_PATHS, log)
         _PREWARM_DONE["done"] = True
