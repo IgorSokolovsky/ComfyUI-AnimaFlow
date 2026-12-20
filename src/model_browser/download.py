@@ -1,7 +1,7 @@
 """The streamed downloader (docs/lora-loader-design.md §2 item 2, §9) --
 destination resolution + filename/subfolder sanitisation, the actual
-`.part`-then-atomic-rename stream, and a serial one-at-a-time queue with
-progress + cancel. Stdlib `urllib` only, no torch/comfy import (`folder_paths`
+`.part`-then-atomic-rename stream, and a FIFO queue with bounded
+concurrency (default 1) plus progress + cancel. Stdlib `urllib` only, no torch/comfy import (`folder_paths`
 is reached only indirectly, via `local._model_dirs`, itself lazy).
 
 🔒 This module is the pack's first code that WRITES a file to disk from a
@@ -70,6 +70,7 @@ a string) -- see `logs.py`'s own module docstring for the full contract.
 """
 from __future__ import annotations
 
+import collections
 import ipaddress
 import json
 import logging
@@ -1202,26 +1203,62 @@ def finalize_successful_download(
 
 
 # ---------------------------------------------------------------------------
-# Serial one-at-a-time queue, with progress + cancel (§9).
+# Download queue with bounded concurrency, progress + cancel (§9).
 # ---------------------------------------------------------------------------
+
+# Hard bounds on the concurrency the owner may pick, and on how much we keep.
+MIN_CONCURRENT = 1
+MAX_CONCURRENT = 4
+MAX_PENDING = 100
+MAX_FINISHED = 50
+
+_FINISHED_STATUSES = ("ok", "error", "cancelled")
+
+
+def _public_status(status: str) -> str:
+    """The detailed outcome a job ends with (`too_large`, `key_required`,
+    `offline`, `write_error`, ...) -> the five-value vocabulary `jobs()`
+    exposes. `progress()` keeps reporting the detailed value."""
+    if status in ("queued", "downloading", "ok", "cancelled"):
+        return status
+    return "error"
 
 
 class DownloadManager:
-    """One download at a time (§9), with progress reported to the UI and a
-    cancel. A single process-wide instance lives in `api.py`
+    """A FIFO download queue with BOUNDED concurrency (§9), progress reported
+    to the UI and a cancel. A single process-wide instance lives in `api.py`
     (`_DOWNLOAD_MANAGER`); this class itself has no aiohttp dependency and
     is directly constructible/testable with a fake `stream_fn`.
 
-    The actual transfer runs on a background `threading.Thread` (NOT the
+    Why this is not a contradiction of docs/lora-loader-design.md §9's "one
+    download at a time (a serial queue)": what §9 actually requires is that
+    a download NEVER blocks a graph run, degrades silently offline, and that
+    our own traffic is rate-limited "since a stack of rows could fan out".
+    That is a bound on fan-out, not serialism for its own sake. The default
+    here is still ONE at a time (`max_concurrent=1`); the owner may raise it
+    to at most `MAX_CONCURRENT` (4), and the pending queue is capped at
+    `MAX_PENDING` -- so fan-out stays bounded, which is the point of §9.
+
+    Every transfer runs on its own background `threading.Thread` (NOT the
     aiohttp executor pool `api.py`'s routes use for their own I/O) -- a
     download can run far longer than any single HTTP request/response
-    cycle, so `start()` launches the thread and returns immediately;
-    `progress()`/`cancel()` are separate, later requests that read/signal
-    the SAME in-flight job by `job_id`.
+    cycle, so `start()` returns immediately; `progress()`/`cancel()`/
+    `jobs()` are separate, later requests that read/signal jobs by id.
+
+    Concurrency model: ALL shared state (`_jobs`, `_queue`, `_running`,
+    `_max_concurrent`) is only touched under `_lock`, and the lock is NEVER
+    held across I/O (`stream_fn` and `finalize_successful_download` run
+    outside it). Per-job state (cancel event, progress counters) lives on
+    the job record, never on the manager, and every callback compares the
+    record by IDENTITY before writing, so a stale thread can never write
+    into a newer job that reused its id. Promotion from queued to running
+    happens in `_pump_locked`, the single place that enforces the cap, so a
+    finishing job and a concurrent `start()` cannot jointly exceed it.
     """
 
     def __init__(
         self,
+        max_concurrent: int = 1,
         *,
         stream_fn: Callable[..., Dict[str, Any]] = stream_download,
         preview_opener: Optional[Callable[[str, float], Any]] = None,
@@ -1233,9 +1270,130 @@ class DownloadManager:
         # `None` (the default, same as everywhere else in this module) means
         # "use the real network", via `fetch_preview_image`'s own default.
         self._preview_opener = preview_opener
-        self._thread: Optional[threading.Thread] = None
-        self._cancel_event: Optional[threading.Event] = None
-        self._job: Optional[Dict[str, Any]] = None
+        self._max_concurrent = self._clamp(max_concurrent, MIN_CONCURRENT)
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._queue: "collections.deque[Dict[str, Any]]" = collections.deque()
+        self._running: set = set()  # ids (`id(job)`) of jobs holding a slot
+        self._seq = 0
+
+    # -- helpers ---------------------------------------------------------
+
+    @staticmethod
+    def _clamp(n: Any, fallback: int) -> int:
+        """`n` clamped to `MIN_CONCURRENT..MAX_CONCURRENT`; anything that
+        isn't a real number (None, "x", bool) yields `fallback`."""
+        if isinstance(n, bool) or not isinstance(n, (int, float)):
+            return fallback
+        try:
+            value = int(n)
+        except (ValueError, OverflowError):
+            return fallback
+        return max(MIN_CONCURRENT, min(MAX_CONCURRENT, value))
+
+    def set_max_concurrent(self, n: Any) -> int:
+        """Set the concurrency limit (clamped to 1..4; a non-number leaves
+        the current value) and return the value actually in force. Raising
+        it immediately starts queued jobs up to the new limit."""
+        with self._lock:
+            self._max_concurrent = self._clamp(n, self._max_concurrent)
+            value = self._max_concurrent
+            self._pump_locked()
+        return value
+
+    def _pending_count_locked(self) -> int:
+        return sum(1 for job in self._queue if job["status"] == "queued")
+
+    def _prune_finished_locked(self) -> None:
+        """Keep only the newest `MAX_FINISHED` finished entries."""
+        finished = [j for j in self._jobs.values() if j["status"] in _FINISHED_STATUSES]
+        excess = len(finished) - MAX_FINISHED
+        if excess <= 0:
+            return
+        finished.sort(key=lambda j: (j["finished_at"] or 0.0, j["seq"]))
+        for job in finished[:excess]:
+            if self._jobs.get(job["job_id"]) is job:
+                del self._jobs[job["job_id"]]
+
+    def _pump_locked(self) -> None:
+        """Promote queued jobs while there is a free slot. MUST be called
+        with `_lock` held; it is the only place a job becomes `downloading`,
+        which is what keeps the cap exact."""
+        while self._queue and len(self._running) < self._max_concurrent:
+            job = self._queue.popleft()
+            if job["status"] != "queued":
+                continue  # cancelled while waiting -- never starts
+            job["status"] = "downloading"
+            job["started_at"] = time.time()
+            self._running.add(id(job))
+            thread = threading.Thread(
+                target=self._run, args=(job,),
+                name=f"model-browser-download-{job['job_id']}", daemon=True,
+            )
+            try:
+                thread.start()
+            except RuntimeError as exc:  # can't spawn a thread -- fail the job, free the slot
+                self._running.discard(id(job))
+                job["status"] = "offline"
+                job["message"] = f"Could not start the download thread: {exc}"
+                job["finished_at"] = time.time()
+        self._prune_finished_locked()
+
+    def _run(self, job: Dict[str, Any]) -> None:
+        job_id = job["job_id"]
+
+        def progress_cb(bytes_written: int, total: Optional[int]) -> None:
+            with self._lock:
+                if self._jobs.get(job_id) is job:
+                    job["bytes"] = bytes_written
+                    job["total"] = total
+
+        result: Dict[str, Any] = {"reason": "offline", "message": "Download failed.", "bytes_written": 0}
+        try:
+            try:
+                result = self._stream_fn(
+                    job["url"], job["dest_path"],
+                    max_size_bytes=job["max_size_bytes"],
+                    timeout=job["timeout"],
+                    progress_cb=progress_cb,
+                    should_cancel=job["cancel_event"].is_set,
+                )
+                if not isinstance(result, dict) or "reason" not in result:
+                    result = {"reason": "offline", "message": "Download failed.", "bytes_written": 0}
+            except Exception as exc:  # noqa: BLE001 - a raising stream_fn ends THIS job, never wedges the queue
+                result = {"reason": "offline", "message": f"Download failed ({type(exc).__name__}).", "bytes_written": 0}
+            if result.get("reason") == "ok":
+                # `finalize_successful_download` is itself designed to never
+                # raise (see its own docstring -- every step inside it is
+                # independently best-effort). This `try/except` is defense-
+                # in-depth ON TOP of that, not a substitute for it: a latent
+                # bug escaping here must still never stop the job's status
+                # below from being set to the download's own real outcome --
+                # a successful download must NEVER be left stuck reporting
+                # `"downloading"` forever because of a finishing-touches bug
+                # that has nothing to do with the download itself.
+                try:
+                    finalize_successful_download(
+                        job["dest_path"],
+                        civitai_meta=job["civitai_meta"],
+                        preview_url=job["preview_url"],
+                        civitai_enabled=job["civitai_enabled"],
+                        preview_opener=self._preview_opener,
+                    )
+                except Exception:  # noqa: BLE001 - never let this affect the download's own reported outcome
+                    pass
+        finally:
+            # Runs for ANY exit (even BaseException): free the slot and pump,
+            # so a dying job can never leave the queue stuck behind it.
+            with self._lock:
+                if self._jobs.get(job_id) is job:
+                    job["status"] = result.get("reason", "offline")
+                    job["message"] = result.get("message", "")
+                    job["bytes"] = result.get("bytes_written", job["bytes"])
+                    job["finished_at"] = time.time()
+                self._running.discard(id(job))
+                self._pump_locked()
+
+    # -- public API ------------------------------------------------------
 
     def start(
         self,
@@ -1248,106 +1406,116 @@ class DownloadManager:
         civitai_meta: Optional[Dict[str, Any]] = None,
         preview_url: Optional[str] = None,
         civitai_enabled: bool = True,
+        meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Launch a new download as `job_id`, or refuse with `"busy"` if one
-        is already running -- the serial-queue rule. Never blocks on the
-        transfer itself.
+        """Enqueue `job_id`. Never refuses as busy and never blocks on the
+        transfer: returns `{"reason": "started"|"queued", "message": "",
+        "job_id": job_id}`, or `{"reason": "queue_full", ..., "job_id":
+        None}` once `MAX_PENDING` jobs are already waiting. The job runs
+        immediately if a slot is free, else FIFO as slots free up.
+
+        `meta` is DISPLAY data only: stored verbatim, echoed by `jobs()`,
+        and never consulted for a path, a URL or any decision.
+
+        Re-using the id of a job that is still queued/downloading returns
+        that job's current state instead of creating a second one; re-using
+        the id of a FINISHED job replaces it with a fresh record (the old
+        thread, if any, is identity-checked and can no longer write to it).
 
         `civitai_meta`/`preview_url`/`civitai_enabled` (2026-07-30 "no info
         sidecar, no preview image" fix) are threaded straight through to
-        `finalize_successful_download`, run on this SAME background thread
-        immediately after `stream_fn` reports `"ok"` -- never for any other
-        outcome (`api.py`'s `download_start_impl` docstring has the full
-        payload-level contract). Running the finalize step on this thread
-        (rather than the aiohttp event loop) means it can never stall
-        ComfyUI's HTTP/WS server the way an inline call would -- the same
-        `run_in_executor`-adjacent reasoning `api.py`'s own module docstring
-        gives for every route in this package; it does mean a poll of
-        `/download/progress` can see `"downloading"` for a little longer
+        `finalize_successful_download`, run on the job's own background
+        thread immediately after `stream_fn` reports `"ok"` -- never for any
+        other outcome (`api.py`'s `download_start_impl` docstring has the
+        full payload-level contract). Running it on that thread (rather than
+        the aiohttp event loop) means it can never stall ComfyUI's HTTP/WS
+        server; it does mean a poll can see `"downloading"` a little longer
         than the bytes-on-disk moment while the (timeout-bounded, best-
-        effort) finalize step runs -- the MODEL file itself is already
-        complete and correct at that point, which is what "never delay the
-        download" is actually about.
+        effort) finalize step runs.
         """
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return {"reason": "busy", "message": "Another download is already in progress.", "job_id": None}
+            existing = self._jobs.get(job_id)
+            if existing is not None and existing["status"] in ("queued", "downloading"):
+                return {"reason": "started" if existing["status"] == "downloading" else "queued", "message": "", "job_id": job_id}
 
-            cancel_event = threading.Event()
-            job: Dict[str, Any] = {"job_id": job_id, "status": "downloading", "bytes": 0, "total": None, "message": ""}
-            self._cancel_event = cancel_event
-            self._job = job
+            will_run_now = len(self._running) < self._max_concurrent and not self._queue
+            if not will_run_now and self._pending_count_locked() >= MAX_PENDING:
+                return {"reason": "queue_full", "message": f"The download queue is full ({MAX_PENDING} waiting).", "job_id": None}
 
-            def progress_cb(bytes_written: int, total: Optional[int]) -> None:
-                with self._lock:
-                    if self._job is job:
-                        job["bytes"] = bytes_written
-                        job["total"] = total
+            self._seq += 1
+            job: Dict[str, Any] = {
+                "job_id": job_id, "status": "queued", "bytes": 0, "total": None, "message": "",
+                "meta": meta if isinstance(meta, dict) else None,
+                "created_at": time.time(), "started_at": None, "finished_at": None,
+                "seq": self._seq, "cancel_event": threading.Event(),
+                "url": url, "dest_path": dest_path, "max_size_bytes": max_size_bytes, "timeout": timeout,
+                "civitai_meta": civitai_meta, "preview_url": preview_url, "civitai_enabled": civitai_enabled,
+            }
+            self._jobs[job_id] = job
+            self._queue.append(job)
+            self._pump_locked()
+            return {"reason": "started" if job["status"] == "downloading" else "queued", "message": "", "job_id": job_id}
 
-            def run() -> None:
-                result = self._stream_fn(
-                    url, dest_path,
-                    max_size_bytes=max_size_bytes,
-                    timeout=timeout,
-                    progress_cb=progress_cb,
-                    should_cancel=cancel_event.is_set,
-                )
-                if result.get("reason") == "ok":
-                    # `finalize_successful_download` is itself designed to
-                    # never raise (see its own docstring -- every step
-                    # inside it is independently best-effort). This
-                    # `try/except` is defense-in-depth ON TOP of that, not a
-                    # substitute for it: a latent bug escaping here must
-                    # still never stop `job["status"]` below from being set
-                    # to the download's own real outcome -- a successful
-                    # download must NEVER be left stuck reporting
-                    # `"downloading"` forever because of a finishing-touches
-                    # bug that has nothing to do with the download itself.
-                    try:
-                        finalize_successful_download(
-                            dest_path,
-                            civitai_meta=civitai_meta,
-                            preview_url=preview_url,
-                            civitai_enabled=civitai_enabled,
-                            preview_opener=self._preview_opener,
-                        )
-                    except Exception:  # noqa: BLE001 - never let this affect the download's own reported outcome
-                        pass
-                with self._lock:
-                    if self._job is job:
-                        job["status"] = result["reason"]
-                        job["message"] = result.get("message", "")
-                        job["bytes"] = result.get("bytes_written", job["bytes"])
+    def jobs(self) -> Dict[str, Any]:
+        """Every known job, newest first -- `{"jobs": [{"job_id", "status",
+        "bytes", "total", "message", "meta", "created_at", "started_at",
+        "finished_at"}]}`, `status` one of `queued|downloading|ok|error|
+        cancelled` (the detailed failure reason is in `message`; `progress()`
+        keeps the detailed status)."""
+        with self._lock:
+            ordered = sorted(self._jobs.values(), key=lambda j: j["seq"], reverse=True)
+            return {"jobs": [
+                {
+                    "job_id": j["job_id"], "status": _public_status(j["status"]),
+                    "bytes": j["bytes"], "total": j["total"], "message": j["message"],
+                    "meta": j["meta"], "created_at": j["created_at"],
+                    "started_at": j["started_at"], "finished_at": j["finished_at"],
+                }
+                for j in ordered
+            ]}
 
-            thread = threading.Thread(target=run, name=f"model-browser-download-{job_id}", daemon=True)
-            self._thread = thread
-            thread.start()
-            return {"reason": "started", "job_id": job_id}
+    def clear_finished(self) -> Dict[str, Any]:
+        """Drop every finished (ok/error/cancelled) entry; queued and
+        running jobs are untouched. Returns `{"cleared": n}`."""
+        with self._lock:
+            done = [jid for jid, j in self._jobs.items() if j["status"] in _FINISHED_STATUSES]
+            for jid in done:
+                del self._jobs[jid]
+            return {"cleared": len(done)}
 
     def progress(self, job_id: Any) -> Dict[str, Any]:
         """The current state of `job_id` -- `{"reason": "ok", "status":
-        "downloading"|"ok"|"cancelled"|"too_large"|"key_required"|
+        "queued"|"downloading"|"ok"|"cancelled"|"too_large"|"key_required"|
         "offline"|"write_error", "bytes": int, "total": int|None, "message":
-        str}`, or `{"reason": "unknown_job"}` if `job_id` doesn't match the
-        (single) job this manager knows about -- covers both "never started"
-        and "a different job is now current"."""
+        str}`, or `{"reason": "unknown_job"}` if `job_id` isn't a job this
+        manager knows about (never started, or pruned/cleared)."""
         with self._lock:
-            job = self._job
-            if job is None or job.get("job_id") != job_id:
+            job = self._jobs.get(job_id) if isinstance(job_id, str) else None
+            if job is None:
                 return {"reason": "unknown_job", "message": "No such download job."}
             return {"reason": "ok", "status": job["status"], "bytes": job["bytes"], "total": job["total"], "message": job["message"]}
 
     def cancel(self, job_id: Any) -> Dict[str, Any]:
-        """Signal `job_id`'s cancel event -- the running transfer notices
-        (`should_cancel()`) at its next chunk boundary and cleans up its own
-        `.part` file; this method itself returns immediately, it does not
-        wait for the thread to actually stop."""
+        """Cancel `job_id`. A QUEUED job is dropped on the spot (status
+        `cancelled`, it never starts). A RUNNING one has its cancel event
+        set -- the transfer notices (`should_cancel()`) at its next chunk
+        boundary and cleans up its own `.part` file; this method itself
+        returns immediately, it does not wait for the thread to stop."""
         with self._lock:
-            job = self._job
-            if job is None or job.get("job_id") != job_id:
+            job = self._jobs.get(job_id) if isinstance(job_id, str) else None
+            if job is None:
                 return {"reason": "unknown_job", "message": "No such download job."}
-            if self._cancel_event is not None:
-                self._cancel_event.set()
+            if job["status"] == "queued":
+                job["status"] = "cancelled"
+                job["message"] = "Download cancelled."
+                job["finished_at"] = time.time()
+                try:
+                    self._queue.remove(job)
+                except ValueError:
+                    pass
+                self._prune_finished_locked()
+            else:
+                job["cancel_event"].set()
             return {"reason": "cancelling", "message": "Cancelling…"}
 
 
@@ -1366,4 +1534,8 @@ __all__ = (
     "fetch_preview_image",
     "finalize_successful_download",
     "DownloadManager",
+    "MIN_CONCURRENT",
+    "MAX_CONCURRENT",
+    "MAX_PENDING",
+    "MAX_FINISHED",
 )

@@ -2286,6 +2286,39 @@ Consequences, all deliberate:
 - The Loader Panel got nothing until milestone 3 (built 2026-08-03) — accepted at the time; it
   already worked before then.
 
+### 9b. REVERSED — downloads QUEUE, with bounded concurrency (owner, 2026-12-20)
+
+`DownloadManager` enforced "one download at a time (a serial queue)" by refusing a second
+download with `{"reason": "busy"}`, and the frontend's brief said explicitly to *"surface
+`busy` rather than queueing"*. Both are gone: a second download now **queues**, and a
+**Concurrent downloads** control in the new Downloads tab runs 1–4 at once.
+
+**Why this does not contradict §9.** Re-read what §9 actually asks for: *never block a
+graph run*, *degrade silently offline*, and *rate limiting — ours, not just Civitai's,
+since a stack of rows could fan out*. That last one is about **bounded** fan-out, not
+about serialism as a value. A hard cap of 4, with everything else queued FIFO, is bounded;
+what §9 exists to prevent is an unbounded stack of rows all reaching for the network at
+once, and that remains impossible. Transfers still run on background threads, so nothing
+moved onto the event loop and no graph run can wait on one.
+
+**The control is a single number, 1–4, defaulting to 1, and 1 IS the queue.** Deliberately
+not a toggle plus a number: "serial or parallel" and "how many" are the same question
+asked twice, and two controls can disagree with each other.
+
+Consequences, all deliberate:
+
+- `busy` no longer exists as a start outcome. `start()` returns `started` or `queued`, and
+  `queue_full` past a 100-deep cap.
+- `jobs()` exposes five statuses (`queued|downloading|ok|error|cancelled`) for display,
+  while `progress()` keeps the **detailed** status. That split matters: the modal's
+  gated-card path keys off `key_required` from `progress()`, and collapsing it everywhere
+  would have silently regressed Civitai key detection.
+- Download buttons are no longer disabled while another download runs; that guard existed
+  only to avoid provoking `busy`.
+- Per-job state replaced the manager's single `_thread`/`_cancel_event`/`_job` and the
+  frontend's single `_activeDownload`. Both were written for exactly one job, and both
+  would have cross-wired progress between concurrent downloads if left alone.
+
 ---
 
 ## 10. Tests

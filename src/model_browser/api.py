@@ -90,6 +90,9 @@ resolve/write a path.
     POST /wtn/model_browser/download/start     {kind, subfolder, filename, download_url, size_kb?}
     GET  /wtn/model_browser/download/progress?job_id=...
     POST /wtn/model_browser/download/cancel    {job_id}
+    GET  /wtn/model_browser/download/jobs
+    POST /wtn/model_browser/download/clear
+    POST /wtn/model_browser/download/concurrency {n}
 
 The model/version DETAIL VIEW's own backend (`docs/lora-loader-design.md`'s
 "The detail view", §7c-ii/§7d-i) -- see `model_detail.py`'s own module
@@ -243,9 +246,16 @@ _COMMUNITY_IMAGES_LIMITER = rate_limit.MinIntervalLimiter(_COMMUNITY_IMAGES_MIN_
 _COMMUNITY_IMAGES_DEFAULT_LIMIT = 24
 _COMMUNITY_IMAGES_MAX_LIMIT = 60
 
-# §9's "one download at a time (a serial queue)" -- a single process-wide
-# manager; every `download_*_impl` function below goes through THIS
-# instance, never constructs its own.
+# A single process-wide manager; every `download_*_impl` function below goes
+# through THIS instance, never constructs its own.
+#
+# Rule changed from §9's "one download at a time (a serial queue)" to a FIFO
+# queue with BOUNDED concurrency (default 1, owner-raisable to at most 4,
+# pending capped at 100). That still satisfies docs/lora-loader-design.md §9,
+# whose actual requirements are: never block a graph run, degrade silently
+# offline, and rate-limit our own traffic "since a stack of rows could fan
+# out" -- a bound on fan-out, not serialism for its own sake. A capped
+# concurrency honours that; an unbounded one would not.
 _DOWNLOAD_MANAGER = download.DownloadManager()
 
 
@@ -1466,10 +1476,13 @@ def download_start_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
         rejection; `stream_download`'s own live byte-counting cap is the
         one that actually matters (a lying/absent `size_kb` doesn't skip
         it), this is just an early exit;
-      - `busy`                -- another download is already running (the
-        serial-queue rule) -- `download.DownloadManager.start`'s own
-        result, passed through;
-      - `started`             -- `job_id` is set; poll `/download/progress`.
+      - `queue_full`          -- the pending queue is at its cap
+        (`download.MAX_PENDING`) -- `download.DownloadManager.start`'s own
+        result, passed through. There is no `busy` any more: a download
+        that can't run yet is queued;
+      - `started` / `queued`  -- `job_id` is set; poll `/download/progress`
+        or `/download/jobs`. The queue changes nothing about what is
+        allowed to be queued: every check above runs first, unchanged.
 
     The resolved API key (if any) is appended to `download_url` as a
     `?token=` query parameter ONLY here, server-side, right before the
@@ -1532,16 +1545,25 @@ def download_start_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     civitai_meta = payload.get("civitai_meta")
     preview_url = payload.get("preview_url")
 
+    # Display-only echo for the Downloads tab (`jobs()`): the manager never
+    # lets it influence a path, a URL or any decision.
+    job_meta: Dict[str, Any] = {"filename": filename if isinstance(filename, str) else None, "kind": kind}
+    result_name = payload.get("name")
+    if not isinstance(result_name, str) and isinstance(civitai_meta, dict):
+        result_name = civitai_meta.get("name")
+    if isinstance(result_name, str) and result_name:
+        job_meta["name"] = result_name
+
     job_id = uuid.uuid4().hex
     start_result = _DOWNLOAD_MANAGER.start(
-        job_id, fetch_url, dest_path, max_size_bytes=max_bytes,
+        job_id, fetch_url, dest_path, max_size_bytes=max_bytes, meta=job_meta,
         civitai_meta=civitai_meta if isinstance(civitai_meta, dict) else None,
         preview_url=preview_url if isinstance(preview_url, str) and preview_url else None,
         civitai_enabled=bool(payload.get("civitai_enabled", True)),
     )
-    if start_result["reason"] != "started":
+    if start_result["reason"] not in ("started", "queued"):
         return {**start_result, "job_id": None}
-    return {"reason": "started", "message": "", "job_id": job_id}
+    return {"reason": start_result["reason"], "message": "", "job_id": job_id}
 
 
 def download_progress_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1557,6 +1579,26 @@ def download_cancel_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     passthrough to `_DOWNLOAD_MANAGER.cancel`."""
     payload = payload or {}
     return _DOWNLOAD_MANAGER.cancel(payload.get("job_id"))
+
+
+def download_jobs_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """`GET /wtn/model_browser/download/jobs`'s body -- every known job,
+    newest first (`_DOWNLOAD_MANAGER.jobs`)."""
+    return _DOWNLOAD_MANAGER.jobs()
+
+
+def download_clear_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """`POST /wtn/model_browser/download/clear`'s body -- drops finished
+    entries, `{"cleared": n}`."""
+    return _DOWNLOAD_MANAGER.clear_finished()
+
+
+def download_concurrency_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """`POST /wtn/model_browser/download/concurrency` `{n}` -- sets how many
+    downloads may run at once (clamped by the manager) and returns
+    `{"max_concurrent": <value in force>}`."""
+    payload = payload or {}
+    return {"max_concurrent": _DOWNLOAD_MANAGER.set_max_concurrent(payload.get("n"))}
 
 
 try:
@@ -1793,6 +1835,25 @@ try:
         payload = await request.json()
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, functools.partial(download_cancel_impl, payload))
+        return web.json_response(result, status=200)
+
+    @routes.get("/wtn/model_browser/download/jobs")
+    async def _route_download_jobs(request):  # noqa: ANN001 - aiohttp handler signature
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, functools.partial(download_jobs_impl, {}))
+        return web.json_response(result, status=200)
+
+    @routes.post("/wtn/model_browser/download/clear")
+    async def _route_download_clear(request):  # noqa: ANN001 - aiohttp handler signature
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, functools.partial(download_clear_impl, {}))
+        return web.json_response(result, status=200)
+
+    @routes.post("/wtn/model_browser/download/concurrency")
+    async def _route_download_concurrency(request):  # noqa: ANN001 - aiohttp handler signature
+        payload = await request.json()
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, functools.partial(download_concurrency_impl, payload))
         return web.json_response(result, status=200)
 
 except Exception:  # noqa: BLE001 - any failure here means "not running inside ComfyUI"

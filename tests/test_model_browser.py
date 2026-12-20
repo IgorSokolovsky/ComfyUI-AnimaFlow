@@ -5061,7 +5061,8 @@ def test_download_manager_start_progress_and_completion():
 
     manager = download.DownloadManager(stream_fn=fake_stream)
     result = manager.start("job-1", "https://civitai.com/x", "/tmp/does-not-matter.safetensors")
-    assert result == {"reason": "started", "job_id": "job-1"}
+    # (2026-08 queue rework: `start` now also carries `"message": ""`.)
+    assert result == {"reason": "started", "message": "", "job_id": "job-1"}
 
     # `start` launches a background thread -- give it a moment to finish
     # (the fake stream_fn returns immediately, no real I/O) before asserting
@@ -5081,26 +5082,6 @@ def test_download_manager_unknown_job_id():
     manager = download.DownloadManager(stream_fn=lambda *a, **k: {"reason": "ok", "bytes_written": 0})
     assert manager.progress("no-such-job")["reason"] == "unknown_job"
     assert manager.cancel("no-such-job")["reason"] == "unknown_job"
-
-
-def test_download_manager_busy_while_a_download_is_in_flight():
-    started_event = threading.Event()
-    release_event = threading.Event()
-
-    def fake_stream(url, dest_path, *, max_size_bytes, timeout, progress_cb, should_cancel):
-        started_event.set()
-        release_event.wait(timeout=5)
-        return {"reason": "ok", "bytes_written": 0}
-
-    manager = download.DownloadManager(stream_fn=fake_stream)
-    first = manager.start("job-a", "https://civitai.com/a", "/tmp/a.safetensors")
-    assert first["reason"] == "started"
-    assert started_event.wait(timeout=5), "the background thread never started"
-
-    second = manager.start("job-b", "https://civitai.com/b", "/tmp/b.safetensors")
-    assert second == {"reason": "busy", "message": "Another download is already in progress.", "job_id": None}
-
-    release_event.set()  # let the first job finish so the thread doesn't leak past this test
 
 
 def test_download_manager_cancel_signals_should_cancel_and_reaches_cancelled_status():
@@ -6948,7 +6929,8 @@ class _FakeDownloadManager:
         self._progress_result = progress_result or {"reason": "ok", "status": "downloading", "bytes": 0, "total": None, "message": ""}
         self._cancel_result = cancel_result or {"reason": "cancelling", "message": "Cancelling…"}
 
-    def start(self, job_id, url, dest_path, *, max_size_bytes, civitai_meta=None, preview_url=None, civitai_enabled=True):
+    def start(self, job_id, url, dest_path, *, max_size_bytes, civitai_meta=None, preview_url=None, civitai_enabled=True, meta=None):
+        self.start_metas = getattr(self, "start_metas", []) + [meta]
         self.start_calls.append((job_id, url, dest_path, max_size_bytes))
         self.start_kwargs.append({"civitai_meta": civitai_meta, "preview_url": preview_url, "civitai_enabled": civitai_enabled})
         return dict(self._start_result)
@@ -6956,6 +6938,16 @@ class _FakeDownloadManager:
     def progress(self, job_id):
         self.progress_calls.append(job_id)
         return dict(self._progress_result)
+
+    def jobs(self):
+        return {"jobs": []}
+
+    def clear_finished(self):
+        return {"cleared": 0}
+
+    def set_max_concurrent(self, n):
+        self.concurrency_calls = getattr(self, "concurrency_calls", []) + [n]
+        return 2
 
     def cancel(self, job_id):
         self.cancel_calls.append(job_id)
@@ -7159,8 +7151,8 @@ def test_download_start_impl_defaults_civitai_enabled_true_and_tolerates_a_non_d
             restore()
 
 
-def test_download_start_impl_propagates_busy_from_the_manager():
-    fake, restore = _install_fake_download_manager(start_result={"reason": "busy", "message": "Another download is already in progress.", "job_id": None})
+def test_download_start_impl_propagates_queue_full_from_the_manager():
+    fake, restore = _install_fake_download_manager(start_result={"reason": "queue_full", "message": "full", "job_id": None})
     with tempfile.TemporaryDirectory() as tmp:
         loras_root = os.path.join(tmp, "loras")
         os.makedirs(loras_root)
@@ -7170,7 +7162,7 @@ def test_download_start_impl_propagates_busy_from_the_manager():
                 "kind": "loras", "filename": "new.safetensors", "subfolder": "",
                 "download_url": "https://civitai.com/x",
             })
-            assert result["reason"] == "busy"
+            assert result["reason"] == "queue_full"
             assert result["job_id"] is None
         finally:
             restore_fp()
@@ -7192,6 +7184,303 @@ def test_download_progress_impl_and_cancel_impl_delegate_to_the_manager():
         assert fake.cancel_calls == ["job-1"]
     finally:
         restore()
+
+
+# --- queue + bounded concurrency (2026-08 rework) --------------------------
+
+
+class _Gate:
+    """A controllable fake `stream_fn`: records start order/concurrency and
+    blocks each job on its own event so tests are deterministic."""
+
+    def __init__(self, raise_for=()):
+        self.lock = threading.Lock()
+        self.started = []
+        self.active = 0
+        self.peak = 0
+        self.events = {}
+        self.start_events = {}
+        self.raise_for = set(raise_for)
+
+    def _ev(self, d, key):
+        with self.lock:
+            return d.setdefault(key, threading.Event())
+
+    def stream(self, url, dest_path, *, max_size_bytes, timeout, progress_cb, should_cancel):
+        key = url.rsplit("/", 1)[-1]
+        with self.lock:
+            self.started.append(key)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        self._ev(self.start_events, key).set()
+        try:
+            gate = self._ev(self.events, key)
+            while not gate.wait(0.005):
+                if should_cancel():
+                    return {"reason": "cancelled", "message": "Download cancelled.", "bytes_written": 0}
+            if key in self.raise_for:
+                raise RuntimeError("boom")
+            return {"reason": "ok", "message": "", "bytes_written": 1}
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def wait_started(self, key):
+        assert self._ev(self.start_events, key).wait(5), f"{key} never started"
+
+    def release(self, key):
+        self._ev(self.events, key).set()
+
+
+def _wait_status(manager, job_id, want, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        status = manager.progress(job_id).get("status")
+        if status == want:
+            return
+        time.sleep(0.002)
+    raise AssertionError(f"{job_id} never reached {want!r} (now {manager.progress(job_id)})")
+
+
+def _u(key):
+    return f"https://civitai.com/{key}"
+
+
+def test_download_manager_second_start_queues_fifo_with_default_concurrency():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    assert manager.start("a", _u("a"), "/tmp/a.safetensors")["reason"] == "started"
+    gate.wait_started("a")
+    second = manager.start("b", _u("b"), "/tmp/b.safetensors")
+    third = manager.start("c", _u("c"), "/tmp/c.safetensors")
+    assert second == {"reason": "queued", "message": "", "job_id": "b"}
+    assert third["reason"] == "queued"
+    assert manager.progress("b")["status"] == "queued"
+    assert gate.started == ["a"]
+    gate.release("a")
+    gate.wait_started("b")
+    _wait_status(manager, "a", "ok")
+    assert gate.started == ["a", "b"]  # c still waits behind b
+    gate.release("b")
+    gate.wait_started("c")
+    gate.release("c")
+    _wait_status(manager, "c", "ok")
+    assert gate.started == ["a", "b", "c"] and gate.peak == 1
+
+
+def test_download_manager_runs_three_at_once_and_never_more():
+    gate = _Gate()
+    manager = download.DownloadManager(3, stream_fn=gate.stream)
+    results = [manager.start(k, _u(k), f"/tmp/{k}.safetensors")["reason"] for k in "abcd"]
+    assert results == ["started", "started", "started", "queued"]
+    for k in "abc":
+        gate.wait_started(k)
+    assert manager.progress("d")["status"] == "queued" and "d" not in gate.started
+    gate.release("a")
+    gate.wait_started("d")
+    for k in "bcd":
+        gate.release(k)
+    for k in "abcd":
+        _wait_status(manager, k, "ok")
+    assert gate.peak == 3
+
+
+def test_download_manager_set_max_concurrent_clamps_and_promotes():
+    manager = download.DownloadManager(stream_fn=lambda *a, **k: {"reason": "ok", "bytes_written": 0})
+    assert manager.set_max_concurrent(0) == 1
+    assert manager.set_max_concurrent(-1) == 1
+    assert manager.set_max_concurrent(99) == 4
+    assert manager.set_max_concurrent(2) == 2
+    assert manager.set_max_concurrent("x") == 2  # not a number -> unchanged
+    assert manager.set_max_concurrent(None) == 2
+    assert manager.set_max_concurrent(True) == 2
+    assert download.DownloadManager(99, stream_fn=lambda *a, **k: {}).set_max_concurrent("x") == 4
+
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    for k in "abc":
+        manager.start(k, _u(k), f"/tmp/{k}.safetensors")
+    gate.wait_started("a")
+    assert gate.started == ["a"]
+    assert manager.set_max_concurrent(3) == 3
+    gate.wait_started("b")
+    gate.wait_started("c")  # raising the limit promoted both immediately
+    for k in "abc":
+        gate.release(k)
+        _wait_status(manager, k, "ok")
+
+
+def test_download_manager_cancel_queued_job_never_starts():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("a", _u("a"), "/tmp/a.safetensors")
+    gate.wait_started("a")
+    manager.start("b", _u("b"), "/tmp/b.safetensors")
+    manager.start("c", _u("c"), "/tmp/c.safetensors")
+    assert manager.cancel("b")["reason"] == "cancelling"
+    assert manager.progress("b")["status"] == "cancelled"
+    gate.release("a")
+    gate.wait_started("c")  # b was skipped
+    gate.release("c")
+    _wait_status(manager, "c", "ok")
+    assert gate.started == ["a", "c"]
+    assert manager.progress("b")["status"] == "cancelled"
+    statuses = {j["job_id"]: j["status"] for j in manager.jobs()["jobs"]}
+    assert statuses["b"] == "cancelled"
+
+
+def test_download_manager_cancel_running_job_still_signals():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("a", _u("a"), "/tmp/a.safetensors")
+    manager.start("b", _u("b"), "/tmp/b.safetensors")
+    gate.wait_started("a")
+    assert manager.cancel("a") == {"reason": "cancelling", "message": "Cancelling…"}
+    _wait_status(manager, "a", "cancelled")
+    gate.wait_started("b")  # the freed slot is handed on
+    gate.release("b")
+    _wait_status(manager, "b", "ok")
+
+
+def test_download_manager_jobs_order_meta_and_finished_cap():
+    manager = download.DownloadManager(stream_fn=lambda *a, **k: {"reason": "ok", "message": "", "bytes_written": 7})
+    meta = {"filename": "x.safetensors", "kind": "loras", "name": "X"}
+    manager.start("first", _u("first"), "/tmp/f.safetensors", meta=meta)
+    _wait_status(manager, "first", "ok")
+    for i in range(60):
+        manager.start(f"j{i}", _u(f"j{i}"), "/tmp/f.safetensors")
+        _wait_status(manager, f"j{i}", "ok")
+    jobs = manager.jobs()["jobs"]
+    assert len(jobs) == 50  # finished cap
+    assert [j["job_id"] for j in jobs][:3] == ["j59", "j58", "j57"]  # newest first
+    assert "first" not in [j["job_id"] for j in jobs]  # oldest evicted
+    assert set(jobs[0]) == {"job_id", "status", "bytes", "total", "message", "meta", "created_at", "started_at", "finished_at"}
+    assert jobs[0]["status"] == "ok" and jobs[0]["bytes"] == 7 and jobs[0]["finished_at"] is not None
+
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("m", _u("m"), "/tmp/m.safetensors", meta=meta)
+    gate.wait_started("m")
+    entry = manager.jobs()["jobs"][0]
+    assert entry["meta"] == meta and entry["status"] == "downloading" and entry["started_at"] is not None
+    manager.start("n", _u("n"), "/tmp/n.safetensors")
+    entries = manager.jobs()["jobs"]
+    assert [j["status"] for j in entries] == ["queued", "downloading"]
+    assert entries[0]["started_at"] is None and entries[0]["meta"] is None
+    gate.release("m")
+    gate.wait_started("n")
+    gate.release("n")
+    _wait_status(manager, "n", "ok")
+
+
+def test_download_manager_queue_cap():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("run", _u("run"), "/tmp/r.safetensors")
+    gate.wait_started("run")
+    for i in range(100):
+        assert manager.start(f"q{i}", _u(f"q{i}"), "/tmp/q.safetensors")["reason"] == "queued"
+    over = manager.start("over", _u("over"), "/tmp/o.safetensors")
+    assert over["reason"] == "queue_full" and over["job_id"] is None
+    assert manager.progress("over")["reason"] == "unknown_job"
+    # cancelling a pending job frees a slot in the queue
+    manager.cancel("q0")
+    assert manager.start("again", _u("again"), "/tmp/a.safetensors")["reason"] == "queued"
+    for i in range(100):
+        manager.cancel(f"q{i}")
+    manager.cancel("again")
+    gate.release("run")
+    _wait_status(manager, "run", "ok")
+
+
+def test_download_manager_raising_stream_fn_does_not_wedge_queue():
+    gate = _Gate(raise_for=["bad"])
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("bad", _u("bad"), "/tmp/bad.safetensors")
+    manager.start("good", _u("good"), "/tmp/good.safetensors")
+    gate.wait_started("bad")
+    gate.release("bad")
+    gate.wait_started("good")  # the next job still runs
+    assert manager.progress("bad")["status"] in ("offline", "error")
+    assert {j["job_id"]: j["status"] for j in manager.jobs()["jobs"]}["bad"] == "error"
+    gate.release("good")
+    _wait_status(manager, "good", "ok")
+    # and a failed result (non-raising) is also `error` publicly
+    failing = download.DownloadManager(stream_fn=lambda *a, **k: {"reason": "too_large", "message": "big", "bytes_written": 3})
+    failing.start("t", _u("t"), "/tmp/t.safetensors")
+    _wait_status(failing, "t", "too_large")
+    assert failing.progress("t")["message"] == "big"
+    assert failing.jobs()["jobs"][0]["status"] == "error"
+
+
+def test_download_manager_cancelled_id_restart_does_not_resurrect():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("a", _u("a"), "/tmp/a.safetensors")
+    gate.wait_started("a")
+    manager.start("x", _u("x"), "/tmp/x.safetensors")
+    manager.cancel("x")
+    # restart the same id: a FRESH job, queued behind the running one
+    assert manager.start("x", _u("x"), "/tmp/x.safetensors")["reason"] == "queued"
+    assert manager.progress("x")["status"] == "queued"
+    assert len(manager.jobs()["jobs"]) == 2
+    # a still-active id is not duplicated
+    assert manager.start("x", _u("x"), "/tmp/x.safetensors")["reason"] == "queued"
+    assert len(manager.jobs()["jobs"]) == 2
+    gate.release("a")
+    gate.wait_started("x")
+    assert gate.started == ["a", "x"]
+    gate.release("x")
+    _wait_status(manager, "x", "ok")
+
+
+def test_download_manager_clear_finished():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("a", _u("a"), "/tmp/a.safetensors")
+    manager.start("b", _u("b"), "/tmp/b.safetensors")
+    manager.start("c", _u("c"), "/tmp/c.safetensors")
+    gate.wait_started("a")
+    manager.cancel("c")
+    gate.release("a")
+    _wait_status(manager, "a", "ok")
+    gate.wait_started("b")
+    assert manager.clear_finished() == {"cleared": 2}  # a (ok) and c (cancelled)
+    assert [j["job_id"] for j in manager.jobs()["jobs"]] == ["b"]
+    assert manager.clear_finished() == {"cleared": 0}
+    gate.release("b")
+    _wait_status(manager, "b", "ok")
+
+
+def test_download_start_impl_passes_meta_and_queued_through():
+    fake, restore = _install_fake_download_manager(start_result={"reason": "queued", "message": "", "job_id": "ignored"})
+    with tempfile.TemporaryDirectory() as tmp:
+        loras_root = os.path.join(tmp, "loras")
+        os.makedirs(loras_root)
+        restore_fp = _install_fake_folder_paths(roots_by_folder={"loras": [loras_root]}, names_by_folder={"loras": []})
+        try:
+            result = mb_api.download_start_impl({
+                "kind": "loras", "filename": "new.safetensors", "subfolder": "",
+                "download_url": "https://civitai.com/x",
+                "civitai_meta": {"name": "Pretty Name"},
+            })
+            assert result["reason"] == "queued" and result["job_id"]
+            assert fake.start_metas[-1] == {"filename": "new.safetensors", "kind": "loras", "name": "Pretty Name"}
+        finally:
+            restore_fp()
+            restore()
+
+
+def test_download_queue_routes_impls_delegate():
+    fake, restore = _install_fake_download_manager()
+    try:
+        assert mb_api.download_jobs_impl({}) == {"jobs": []}
+        assert mb_api.download_clear_impl({}) == {"cleared": 0}
+        assert mb_api.download_concurrency_impl({"n": 5}) == {"max_concurrent": 2}
+        assert fake.concurrency_calls == [5]
+    finally:
+        restore()
+
 
 
 ALL_TESTS = [
@@ -7493,7 +7782,18 @@ ALL_TESTS = [
     test_stream_download_interrupted_mid_stream_leaves_nothing_the_presence_check_counts,
     test_download_manager_start_progress_and_completion,
     test_download_manager_unknown_job_id,
-    test_download_manager_busy_while_a_download_is_in_flight,
+    test_download_manager_second_start_queues_fifo_with_default_concurrency,
+    test_download_manager_runs_three_at_once_and_never_more,
+    test_download_manager_set_max_concurrent_clamps_and_promotes,
+    test_download_manager_cancel_queued_job_never_starts,
+    test_download_manager_cancel_running_job_still_signals,
+    test_download_manager_jobs_order_meta_and_finished_cap,
+    test_download_manager_queue_cap,
+    test_download_manager_raising_stream_fn_does_not_wedge_queue,
+    test_download_manager_cancelled_id_restart_does_not_resurrect,
+    test_download_manager_clear_finished,
+    test_download_start_impl_passes_meta_and_queued_through,
+    test_download_queue_routes_impls_delegate,
     test_download_manager_cancel_signals_should_cancel_and_reaches_cancelled_status,
     test_preview_extension_for_content_type_maps_known_types_and_rejects_unknown,
     test_fetch_preview_image_success_writes_file_with_correct_extension,
@@ -7579,7 +7879,7 @@ ALL_TESTS = [
     test_download_start_impl_happy_path_starts_a_job_and_never_returns_the_api_key,
     test_download_start_impl_threads_civitai_meta_and_preview_url_through_to_the_manager,
     test_download_start_impl_defaults_civitai_enabled_true_and_tolerates_a_non_dict_meta,
-    test_download_start_impl_propagates_busy_from_the_manager,
+    test_download_start_impl_propagates_queue_full_from_the_manager,
     test_download_progress_impl_and_cancel_impl_delegate_to_the_manager,
 ]
 
