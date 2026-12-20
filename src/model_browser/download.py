@@ -218,12 +218,48 @@ def validate_subfolder(subfolder: Any) -> Optional[str]:
     return value
 
 
+def _installable_dirs(folder: str) -> List[str]:
+    """The kind's configured directories a download may be WRITTEN to: every
+    `local._model_dirs(folder)` entry except those inside ComfyUI's output
+    directory. ComfyUI registers `output/<key>` under model keys so a
+    saved/merged checkpoint is loadable, but `output/` holds generated
+    artifacts (and is synced to Drive on some setups) -- not a place to
+    install a multi-GB model.
+
+    THE ONE PLACE this filtering happens: `destinations_for_kind` (what the
+    client is shown) and `resolve_destination_path` (what a client `root_index`
+    means) BOTH index this exact list, so the two can never disagree. The
+    installed check (`installed_path`) deliberately does NOT use it: "where we
+    may write" and "where a file may already be" are different questions, and
+    a model already sitting in `output/checkpoints` must still read as
+    installed.
+
+    Containment is realpath-then-`commonpath` (`local._is_path_under`), not a
+    string prefix, so `..` and symlinks can't dodge it. Fails OPEN: if the
+    output directory can't be determined (older ComfyUI, a stub), or filtering
+    would leave nothing, the UNFILTERED list is returned -- losing a
+    destination is worse than offering one extra. A foreign
+    `extra_model_paths.yaml` directory is never excluded."""
+    dirs = local._model_dirs(folder)
+    try:
+        import folder_paths  # ComfyUI-only; lazy.
+
+        out_dir = folder_paths.get_output_directory()
+        if not isinstance(out_dir, str) or not out_dir:
+            return dirs
+        kept = [d for d in dirs if not local._is_path_under(d, out_dir)]
+    except Exception:
+        return dirs
+    return kept or dirs
+
+
 def destinations_for_kind(kind: object) -> List[Dict[str, Any]]:
     """`kind` -> every directory a download of that kind may be written to,
     as `[{"index": i, "path": <abs path>, "label": <basename>}, ...]` in
     `folder_paths` order (index 0 is the default `resolve_destination_path`
-    uses). `[]` for an unwhitelisted kind (never touches `folder_paths`) or
-    when the directories can't be determined.
+    uses; `output/` directories are excluded, see `_installable_dirs`). `[]`
+    for an unwhitelisted kind (never touches `folder_paths`) or when the
+    directories can't be determined.
 
     The SERVER owns these paths: the client only ever sends back an `index`
     into this list (`resolve_destination_path`'s `root_index`), never a path.
@@ -233,7 +269,7 @@ def destinations_for_kind(kind: object) -> List[Dict[str, Any]]:
         return []
     return [
         {"index": i, "path": root, "label": os.path.basename(os.path.normpath(root)) or root}
-        for i, root in enumerate(local._model_dirs(folder))
+        for i, root in enumerate(_installable_dirs(folder))
     ]
 
 
@@ -278,7 +314,7 @@ def resolve_destination_path(kind: object, subfolder: Any, filename: Any, root_i
     if isinstance(root_index, bool) or not isinstance(root_index, int):
         return None
 
-    roots = local._model_dirs(folder)
+    roots = _installable_dirs(folder)  # SAME list as `destinations_for_kind`
     if not roots or not 0 <= root_index < len(roots):
         return None
     # The WRITE destination is the chosen root (default: the FIRST, the

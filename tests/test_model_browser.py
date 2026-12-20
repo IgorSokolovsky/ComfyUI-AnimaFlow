@@ -4370,6 +4370,108 @@ def test_destinations_for_kind_one_dir_two_dirs_and_unwhitelisted():
         assert download.destinations_for_kind(bad) == [], bad
 
 
+def _output_dir_setup(tmp, order="out_first", get_output=True):
+    """Stub `folder_paths`: `checkpoints` has an output-dir entry, a models
+    entry and a foreign one. Returns (dirs dict, restore)."""
+    out = os.path.join(tmp, "output")
+    d = {
+        "out": os.path.join(out, "checkpoints"),
+        "models": os.path.join(tmp, "models", "checkpoints"),
+        "foreign": os.path.join(tmp, "mnt", "checkpoints"),
+    }
+    for p in d.values():
+        os.makedirs(p)
+    seq = {"out_first": ["out", "models", "foreign"], "out_mid": ["models", "out", "foreign"]}[order]
+    restore = _install_fake_folder_paths({"checkpoints": [d[k] for k in seq]}, {})
+    fp = sys.modules["folder_paths"]
+    if get_output == "raise":
+        def boom():
+            raise RuntimeError("no output dir")
+        fp.get_output_directory = boom
+    elif get_output:
+        fp.get_output_directory = lambda: out
+    return d, out, restore
+
+
+def test_destinations_omit_output_dir_and_indices_pair_with_resolve():
+    for order in ("out_first", "out_mid"):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out, restore = _output_dir_setup(tmp, order)
+            try:
+                dests = download.destinations_for_kind("checkpoints")
+                paths = [x["path"] for x in dests]
+                assert d["out"] not in paths, paths
+                assert d["models"] in paths and d["foreign"] in paths, paths
+                assert [x["index"] for x in dests] == list(range(len(dests))) == [0, 1]
+                # The trap: client index i must resolve under exactly the dir reported at i.
+                for x in dests:
+                    got = download.resolve_destination_path("checkpoints", "", "m.safetensors", x["index"])
+                    assert got == os.path.join(x["path"], "m.safetensors"), (order, x, got)
+                assert download.resolve_destination_path("checkpoints", "", "m.safetensors", 2) is None
+            finally:
+                restore()
+
+
+def test_installed_check_still_spans_output_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        d, out, restore = _output_dir_setup(tmp)
+        try:
+            f = os.path.join(d["out"], "saved.safetensors")
+            open(f, "wb").close()
+            assert download.installed_path("checkpoints", "", "saved.safetensors") == f
+            assert download.destination_exists("checkpoints", "", "saved.safetensors") is True
+            # ...even though it is not a download destination.
+            assert d["out"] not in [x["path"] for x in download.destinations_for_kind("checkpoints")]
+        finally:
+            restore()
+
+
+def test_destinations_unfiltered_when_output_directory_absent_or_raising():
+    for mode in (False, "raise"):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out, restore = _output_dir_setup(tmp, get_output=mode)
+            try:
+                paths = [x["path"] for x in download.destinations_for_kind("checkpoints")]
+                assert paths == [d["out"], d["models"], d["foreign"]], (mode, paths)
+                assert download.resolve_destination_path("checkpoints", "", "m.safetensors", 0) == os.path.join(d["out"], "m.safetensors")
+            finally:
+                restore()
+
+
+def test_destinations_keep_unfiltered_list_when_filtering_would_empty_it():
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "output")
+        only = os.path.join(out, "checkpoints")
+        os.makedirs(only)
+        restore = _install_fake_folder_paths({"checkpoints": [only]}, {})
+        try:
+            sys.modules["folder_paths"].get_output_directory = lambda: out
+            assert [x["path"] for x in download.destinations_for_kind("checkpoints")] == [only]
+            assert download.resolve_destination_path("checkpoints", "", "m.safetensors", 0) == os.path.join(only, "m.safetensors")
+        finally:
+            restore()
+
+
+def test_destinations_exclude_output_dir_reached_via_dotdot_or_symlink():
+    with tempfile.TemporaryDirectory() as tmp:
+        d, out, restore = _output_dir_setup(tmp)
+        try:
+            dotdot = os.path.join(tmp, "models", "..", "output", "checkpoints")
+            link = os.path.join(tmp, "models", "linked")
+            made_link = True
+            try:
+                os.symlink(d["out"], link)
+            except (OSError, NotImplementedError):
+                made_link = False
+            extra = [dotdot] + ([link] if made_link else [])
+            sys.modules["folder_paths"].get_folder_paths = lambda f: [d["models"]] + extra
+            paths = [x["path"] for x in download.destinations_for_kind("checkpoints")]
+            assert paths == [d["models"]], paths
+            # A string-prefix test would have kept the `..` path ("tmp/models/.." startswith tmp/models).
+        finally:
+            restore()
+
+
 def test_resolve_destination_path_root_index_selects_the_chosen_root_and_zero_is_unchanged():
     with tempfile.TemporaryDirectory() as tmp:
         first, legacy, restore = _two_root_setup(tmp)
@@ -7846,6 +7948,11 @@ ALL_TESTS = [
     test_destination_exists_true_only_when_the_real_file_is_present,
     test_destination_exists_spans_every_configured_dir_but_writes_only_to_the_first,
     test_destinations_for_kind_one_dir_two_dirs_and_unwhitelisted,
+    test_destinations_omit_output_dir_and_indices_pair_with_resolve,
+    test_installed_check_still_spans_output_dir,
+    test_destinations_unfiltered_when_output_directory_absent_or_raising,
+    test_destinations_keep_unfiltered_list_when_filtering_would_empty_it,
+    test_destinations_exclude_output_dir_reached_via_dotdot_or_symlink,
     test_resolve_destination_path_root_index_selects_the_chosen_root_and_zero_is_unchanged,
     test_resolve_destination_path_hostile_root_index_fails_closed,
     test_resolve_destination_path_traversal_still_rejected_for_a_nonzero_root_index,
