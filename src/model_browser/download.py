@@ -81,7 +81,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import civitai_client
 from . import civitai_parse
@@ -218,7 +218,26 @@ def validate_subfolder(subfolder: Any) -> Optional[str]:
     return value
 
 
-def resolve_destination_path(kind: object, subfolder: Any, filename: Any) -> Optional[str]:
+def destinations_for_kind(kind: object) -> List[Dict[str, Any]]:
+    """`kind` -> every directory a download of that kind may be written to,
+    as `[{"index": i, "path": <abs path>, "label": <basename>}, ...]` in
+    `folder_paths` order (index 0 is the default `resolve_destination_path`
+    uses). `[]` for an unwhitelisted kind (never touches `folder_paths`) or
+    when the directories can't be determined.
+
+    The SERVER owns these paths: the client only ever sends back an `index`
+    into this list (`resolve_destination_path`'s `root_index`), never a path.
+    """
+    folder = folder_for_kind(kind)
+    if folder is None:
+        return []
+    return [
+        {"index": i, "path": root, "label": os.path.basename(os.path.normpath(root)) or root}
+        for i, root in enumerate(local._model_dirs(folder))
+    ]
+
+
+def resolve_destination_path(kind: object, subfolder: Any, filename: Any, root_index: Any = 0) -> Optional[str]:
     """`(kind, subfolder, filename)` -> the real destination path a
     download would write to, or `None` if ANY of the three doesn't check
     out: an unwhitelisted `kind` (never touches `folder_paths`, same
@@ -253,13 +272,20 @@ def resolve_destination_path(kind: object, subfolder: Any, filename: Any) -> Opt
     if safe_subfolder is None:
         return None
 
-    roots = local._model_dirs(folder)
-    if not roots:
+    # `root_index` is CLIENT INPUT: only a real int (never a bool, which
+    # `isinstance(True, int)` would let through) is accepted, and it fails
+    # CLOSED when out of range rather than falling back to 0.
+    if isinstance(root_index, bool) or not isinstance(root_index, int):
         return None
-    # The WRITE destination is deliberately the FIRST root only -- see
-    # `installed_path` for the (different) question of what counts as
-    # already installed.
-    return _candidate_under_root(roots[0], safe_subfolder, safe_name)
+
+    roots = local._model_dirs(folder)
+    if not roots or not 0 <= root_index < len(roots):
+        return None
+    # The WRITE destination is the chosen root (default: the FIRST, the
+    # `folder_paths` default-save convention) -- see `installed_path` for the
+    # (different) question of what counts as already installed. The
+    # containment guard runs against THAT root, never `roots[0]`.
+    return _candidate_under_root(roots[root_index], safe_subfolder, safe_name)
 
 
 def _candidate_under_root(root: str, safe_subfolder: str, safe_name: str) -> Optional[str]:
@@ -1525,6 +1551,7 @@ __all__ = (
     "sanitize_filename",
     "validate_subfolder",
     "resolve_destination_path",
+    "destinations_for_kind",
     "destination_exists",
     "installed_path",
     "part_path_for",

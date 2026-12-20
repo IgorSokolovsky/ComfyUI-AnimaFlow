@@ -4347,6 +4347,106 @@ def test_destination_exists_spans_every_configured_dir_but_writes_only_to_the_fi
                 restore()
 
 
+def test_destinations_for_kind_one_dir_two_dirs_and_unwhitelisted():
+    with tempfile.TemporaryDirectory() as tmp:
+        ck = os.path.join(tmp, "checkpoints")
+        os.makedirs(ck)
+        first, legacy, restore = _two_root_setup(tmp)
+        try:
+            fp = sys.modules["folder_paths"]
+            base = fp.get_folder_paths
+            fp.get_folder_paths = lambda f: [ck] if f == "checkpoints" else base(f)
+            assert download.destinations_for_kind("checkpoints") == [{"index": 0, "path": ck, "label": "checkpoints"}]
+            # `unet` -> `diffusion_models`: two directories, legacy-named one first (as the stub is built).
+            assert download.destinations_for_kind("unet") == [
+                {"index": 0, "path": first, "label": "diffusion_models"},
+                {"index": 1, "path": legacy, "label": "unet"},
+            ]
+        finally:
+            restore()
+    # Unwhitelisted: nothing, and `folder_paths` is never touched (none installed here).
+    sys.modules.pop("folder_paths", None)
+    for bad in ("../../etc", "nope", "", None, 3):
+        assert download.destinations_for_kind(bad) == [], bad
+
+
+def test_resolve_destination_path_root_index_selects_the_chosen_root_and_zero_is_unchanged():
+    with tempfile.TemporaryDirectory() as tmp:
+        first, legacy, restore = _two_root_setup(tmp)
+        try:
+            assert download.resolve_destination_path("unet", "", "m.safetensors") == os.path.join(first, "m.safetensors")
+            assert download.resolve_destination_path("unet", "", "m.safetensors", 0) == os.path.join(first, "m.safetensors")
+            assert download.resolve_destination_path("unet", "", "m.safetensors", 1) == os.path.join(legacy, "m.safetensors")
+            assert download.resolve_destination_path("unet", "sub", "m.safetensors", root_index=1) == os.path.join(legacy, "sub", "m.safetensors")
+        finally:
+            restore()
+
+
+def test_resolve_destination_path_hostile_root_index_fails_closed():
+    with tempfile.TemporaryDirectory() as tmp:
+        first, legacy, restore = _two_root_setup(tmp)
+        try:
+            # `True` is the one most likely to slip through: isinstance(True, int).
+            for bad in (True, False, "1", 1.0, -1, 2, 99, None, [1], {"i": 1}):
+                assert download.resolve_destination_path("unet", "", "m.safetensors", bad) is None, repr(bad)
+        finally:
+            restore()
+
+
+def test_resolve_destination_path_traversal_still_rejected_for_a_nonzero_root_index():
+    with tempfile.TemporaryDirectory() as tmp:
+        first, legacy, restore = _two_root_setup(tmp)
+        outside = os.path.join(tmp, "outside")
+        os.makedirs(outside)
+        try:
+            os.symlink(outside, os.path.join(legacy, "escape_link"))
+        except (OSError, NotImplementedError):
+            pass
+        try:
+            for sub, name in (("../outside", "a.safetensors"), ("..", "a.safetensors"), ("/etc", "a.safetensors"),
+                              ("", "../a.safetensors"), ("", "/abs.safetensors"), ("de\x00", "a.safetensors"),
+                              ("", "a\x00.safetensors"), ("escape_link", "a.safetensors")):
+                assert download.resolve_destination_path("unet", sub, name, 1) is None, (sub, name)
+        finally:
+            restore()
+
+
+def test_destinations_impl_route_shape_covers_every_active_kind():
+    with tempfile.TemporaryDirectory() as tmp:
+        first, legacy, restore = _two_root_setup(tmp)
+        try:
+            result = mb_api.destinations_impl({})
+            assert set(result) == {"destinations"}
+            dests = result["destinations"]
+            assert set(dests) == set(kinds.ACTIVE_KINDS)
+            assert [d["index"] for d in dests["unet"]] == [0, 1]
+            assert [d["path"] for d in dests["unet"]] == [first, legacy]
+            assert all(set(d) == {"index", "path", "label"} for ds in dests.values() for d in ds)
+        finally:
+            restore()
+
+
+def test_download_start_impl_passes_root_index_through_and_rejects_a_hostile_one():
+    fake, restore_mgr = _install_fake_download_manager()
+    with tempfile.TemporaryDirectory() as tmp:
+        first, legacy, restore = _two_root_setup(tmp)
+        try:
+            base = {"kind": "unet", "filename": "m.safetensors", "download_url": "https://civitai.com/api/download/models/1"}
+            result = mb_api.download_start_impl({**base, "root_index": 1})
+            assert result["reason"] == "started"
+            assert fake.start_calls[-1][2] == os.path.join(legacy, "m.safetensors")
+            result = mb_api.download_start_impl(dict(base))  # absent -> default root, as before
+            assert fake.start_calls[-1][2] == os.path.join(first, "m.safetensors")
+            n = len(fake.start_calls)
+            for bad in (True, "1", 1.0, -1, 99, None):
+                result = mb_api.download_start_impl({**base, "root_index": bad})
+                assert result["reason"] == "invalid_destination", repr(bad)
+            assert len(fake.start_calls) == n
+        finally:
+            restore()
+            restore_mgr()
+
+
 def kind_folder(kind):
     return kinds.folder_for_kind(kind)
 
@@ -7745,6 +7845,12 @@ ALL_TESTS = [
     test_resolve_destination_path_subfolder_that_escapes_root_via_realpath_is_rejected,
     test_destination_exists_true_only_when_the_real_file_is_present,
     test_destination_exists_spans_every_configured_dir_but_writes_only_to_the_first,
+    test_destinations_for_kind_one_dir_two_dirs_and_unwhitelisted,
+    test_resolve_destination_path_root_index_selects_the_chosen_root_and_zero_is_unchanged,
+    test_resolve_destination_path_hostile_root_index_fails_closed,
+    test_resolve_destination_path_traversal_still_rejected_for_a_nonzero_root_index,
+    test_destinations_impl_route_shape_covers_every_active_kind,
+    test_download_start_impl_passes_root_index_through_and_rejects_a_hostile_one,
     test_destination_exists_subfolder_in_legacy_dir_and_part_files_ignored,
     test_destination_exists_rejects_hostile_input_for_every_root,
     test_installed_path_unwhitelisted_kind_does_not_touch_folder_paths,

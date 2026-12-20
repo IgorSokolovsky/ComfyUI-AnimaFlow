@@ -3495,6 +3495,120 @@ test("BUG (owner, 2026-08-01): .wtn-cs-panel's width reads the shared --wtn-pane
 
 // =========================================================================
 
+// ---- progress ticks patch in place; they never rebuild (owner-reported: an
+// open version <select> snapped shut every poll tick) -----------------------
+function containsNodeIn(root, target) {
+  if (root === target) {
+    return true;
+  }
+  return (root.children || []).some((c) => containsNodeIn(c, target));
+}
+
+await asyncTest("openCivitaiSearch: a progress tick keeps the SAME card nodes (open <select> survives) and updates the %; the terminal tick still flips to installed", async () => {
+  _resetDownloadStateForTests();
+  const multi = makeMultiVersionSearchResult({ modelId: 61, name: "Tick Multi" });
+  const other = makeResult({ modelId: 62, versionId: 62, name: "Idle One" });
+  const prog = { status: "downloading", bytes: 10, total: 100 };
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/search")) {
+      return jsonResponse({ reason: "ok", message: "", results: [multi, other], next_cursor: null, public_only: false });
+    }
+    if (u.includes("/download/start")) {
+      return jsonResponse({ reason: "started", message: "", job_id: "job-tick" });
+    }
+    if (u.includes("/download/progress")) {
+      return jsonResponse({ reason: "ok", message: "", ...prog });
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  });
+  try {
+    const doc = makeDocStub();
+    const anchor = doc.createElement("button");
+    const handle = openCivitaiSearch({ ctx: { doc, getCanvasEl: () => null }, anchorEl: anchor, kind: "loras", pollIntervalMs: 10 });
+    await settle();
+    const cardOf = (name) => findAll(handle.overlay, "wtn-cs-card").find((c) => textOf(c).includes(name));
+    findAll(cardOf("Tick Multi"), "wtn-cs-action").find((e) => e.textContent === "↓ Download").dispatch("click", { stopPropagation() {} });
+    await settle();
+    await new Promise((r) => setTimeout(r, 40));
+    const card = cardOf("Tick Multi");
+    const idle = cardOf("Idle One");
+    const sel = findAllByTag(card, "select")[0];
+    assert.ok(sel, "the multi-version card has a version select");
+    sel.__marker = "open";
+    assert.match(textOf(card), /10%/);
+    prog.bytes = 62;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(containsNodeIn(handle.overlay, sel), "the same <select> object is still in the tree");
+    assert.equal(sel.__marker, "open");
+    assert.equal(cardOf("Tick Multi"), card, "the card node was not replaced");
+    assert.equal(cardOf("Idle One"), idle, "an idle card is untouched");
+    assert.match(textOf(card), /62%/, "...and the tick still updated the visible number");
+    assert.equal(findAll(card, "wtn-cs-bar")[0].children[0].style.width, "62%");
+
+    prog.status = "ok";
+    prog.bytes = 100;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.notEqual(cardOf("Tick Multi"), card, "terminal = full render");
+    assert.equal(findAll(cardOf("Tick Multi"), "wtn-cs-action-installed").length, 1);
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+await asyncTest("openModelDetailPanel: a progress tick patches the readout and keeps the view + version <select> nodes; the terminal tick repaints", async () => {
+  _resetDownloadStateForTests();
+  const result = makeMultiVersionSearchResult({ modelId: 71, name: "Panel Tick" });
+  invalidateModelDetail(71, 1);
+  const prog = { status: "downloading", bytes: 10, total: 100 };
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/model_detail")) {
+      return jsonResponse({ reason: "found", message: "", offline_reason: null, model_description: null, model_description_checked: true, version_description: null, gallery: [] });
+    }
+    if (u.includes("/download/start")) {
+      return jsonResponse({ reason: "started", message: "", job_id: "job-ptick" });
+    }
+    if (u.includes("/download/progress")) {
+      return jsonResponse({ reason: "ok", message: "", ...prog });
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  });
+  try {
+    const doc = makeDocStub();
+    const anchor = doc.createElement("button");
+    const handle = openModelDetailPanel({ ctx: { doc, getCanvasEl: () => null }, anchorEl: anchor, kind: "loras", result, versionId: 1, pollIntervalMs: 10 });
+    await settle();
+    const dlBtn = findAll(handle.overlay, "wtn-cs-action").find((e) => e.textContent === "↓ Download");
+    assert.ok(dlBtn, "the panel offers a Download button");
+    dlBtn.dispatch("click", { stopPropagation() {} });
+    await settle();
+    await new Promise((r) => setTimeout(r, 40));
+    const readout = findAll(handle.overlay, "wtn-cs-actioncol-row")[0];
+    assert.ok(readout, "the panel shows a download readout");
+    const sel = findAll(handle.overlay, "wtn-dv-version-sel")[0];
+    sel.__marker = "open";
+    assert.match(textOf(readout), /10%/);
+    prog.bytes = 48;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(containsNodeIn(handle.overlay, sel), "the version <select> survived the tick");
+    assert.equal(sel.__marker, "open");
+    assert.ok(containsNodeIn(handle.overlay, readout), "the readout is the same node");
+    assert.match(textOf(readout), /48%/);
+    prog.status = "ok";
+    prog.bytes = 100;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(!containsNodeIn(handle.overlay, sel), "terminal repaints the panel");
+    assert.equal(findAll(handle.overlay, "wtn-cs-actioncol-row").length, 0, "the in-flight readout is gone after the terminal repaint");
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
 console.log(`\n${count - failures}/${count} passed`);
 if (failures > 0) {
   process.exitCode = 1;

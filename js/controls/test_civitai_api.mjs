@@ -27,6 +27,7 @@ import {
   searchModels,
   searchUnscoped,
   startDownload,
+  fetchDestinations,
   deleteModel,
   savePreview,
   listDownloadJobs,
@@ -982,6 +983,40 @@ await asyncTest("startDownload: sends `name` only when given", async () => {
     assert.equal(bodies[0].name, "Pretty");
     await startDownload(base);
     assert.ok(!("name" in bodies[1]));
+  } finally {
+    restoreFetch();
+  }
+});
+
+await asyncTest("startDownload: rootIndex goes out as root_index (0 included), and is omitted when unset or not an integer", async () => {
+  const bodies = [];
+  stubFetch(async (url, opts) => {
+    bodies.push(JSON.parse(opts.body));
+    return jsonResponse({ reason: "started", message: "", job_id: "j" });
+  });
+  try {
+    const base = { kind: "unet", filename: "a.safetensors", downloadUrl: "https://civitai.com/x" };
+    await startDownload({ ...base, rootIndex: 1 });
+    await startDownload({ ...base, rootIndex: 0 });
+    await startDownload(base);
+    await startDownload({ ...base, rootIndex: "1" });
+    assert.equal(bodies[0].root_index, 1);
+    assert.equal(bodies[1].root_index, 0);
+    assert.ok(!("root_index" in bodies[2]));
+    assert.ok(!("root_index" in bodies[3]));
+  } finally {
+    restoreFetch();
+  }
+});
+
+await asyncTest("fetchDestinations: returns the map on success, null on a transport failure or unreadable reply", async () => {
+  try {
+    stubFetch(async () => jsonResponse({ destinations: { unet: [{ index: 0, path: "/m/unet", label: "unet" }] } }));
+    assert.equal((await fetchDestinations()).unet[0].path, "/m/unet");
+    stubFetch(async () => jsonResponse({ nope: 1 }));
+    assert.equal(await fetchDestinations(), null);
+    stubFetch(async () => { throw new Error("down"); });
+    assert.equal(await fetchDestinations(), null);
   } finally {
     restoreFetch();
   }

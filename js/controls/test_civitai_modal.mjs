@@ -20,6 +20,8 @@ import {
   destinationLabelForKind,
   downloadKindChoices,
   resolveDownloadKind,
+  resolveDownloadChoice,
+  displayPathForDestination,
   addFilterValue,
   removeFilterValue,
   parseStoredList,
@@ -154,9 +156,52 @@ test("destinationLabelForKind: an unmapped-but-truthy kind still produces a plau
 // "no reliable API field" subsection).
 // =========================================================================
 
-test("downloadKindChoices: offers both checkpoints and unet, symmetrically, for EITHER derived kind", () => {
-  assert.deepEqual(downloadKindChoices("checkpoints"), ["checkpoints", "unet"]);
-  assert.deepEqual(downloadKindChoices("unet"), ["checkpoints", "unet"]);
+const STOCK_DESTINATIONS = {
+  checkpoints: [{ index: 0, path: "/content/ComfyUI/models/checkpoints", label: "checkpoints" }],
+  // ComfyUI's stock order: the LEGACY `unet` directory is first.
+  unet: [
+    { index: 0, path: "/content/ComfyUI/models/unet", label: "unet" },
+    { index: 1, path: "/content/ComfyUI/models/diffusion_models", label: "diffusion_models" },
+  ],
+  loras: [{ index: 0, path: "/content/ComfyUI/models/loras", label: "loras" }],
+};
+
+test("downloadKindChoices: a stock server payload yields THREE destinations with real paths, for EITHER derived kind", () => {
+  for (const kind of ["checkpoints", "unet"]) {
+    const choices = downloadKindChoices(kind, STOCK_DESTINATIONS);
+    assert.deepEqual(choices.map((c) => c.label), ["models/checkpoints", "models/unet", "models/diffusion_models"]);
+    assert.deepEqual(choices.map((c) => [c.kind, c.rootIndex]), [["checkpoints", 0], ["unet", 0], ["unet", 1]]);
+    assert.deepEqual(choices.map((c) => c.value), ["checkpoints:0", "unet:0", "unet:1"]);
+  }
+});
+
+test("downloadKindChoices: extra_model_paths directories show up too, with their full path", () => {
+  const dest = { checkpoints: [{ index: 0, path: "/content/ComfyUI/models/checkpoints" }, { index: 1, path: "/drive/shared/ckpts" }], unet: [] };
+  assert.deepEqual(downloadKindChoices("checkpoints", dest).map((c) => c.label), ["models/checkpoints", "/drive/shared/ckpts"]);
+});
+
+test("downloadKindChoices: with no/garbage destinations it falls back to one guess per kind at rootIndex 0", () => {
+  for (const bad of [undefined, null, {}, "x", { checkpoints: "nope", unet: [{ index: "a" }, null, { index: 0 }] }]) {
+    const choices = downloadKindChoices("unet", bad);
+    assert.deepEqual(choices.map((c) => [c.kind, c.rootIndex]), [["checkpoints", 0], ["unet", 0]]);
+    assert.ok(choices.every((c) => c.label.startsWith("models/")));
+  }
+});
+
+test("displayPathForDestination: trims to the models/ tail, keeps foreign paths, tolerates Windows separators and garbage", () => {
+  assert.equal(displayPathForDestination("/content/ComfyUI/models/unet"), "models/unet");
+  assert.equal(displayPathForDestination("C:\\ComfyUI\\models\\unet\\"), "models/unet");
+  assert.equal(displayPathForDestination("/drive/ckpts"), "/drive/ckpts");
+  assert.equal(displayPathForDestination(null), "");
+});
+
+test("resolveDownloadChoice: the legacy-first second unet directory is addressable by value; default is the derived kind's first directory", () => {
+  const c = resolveDownloadChoice("checkpoints", "unet:1", STOCK_DESTINATIONS);
+  assert.deepEqual([c.kind, c.rootIndex], ["unet", 1]);
+  const d = resolveDownloadChoice("unet", null, STOCK_DESTINATIONS);
+  assert.deepEqual([d.kind, d.rootIndex, d.label], ["unet", 0, "models/unet"]);
+  const l = resolveDownloadChoice("loras", "unet:1", STOCK_DESTINATIONS);
+  assert.deepEqual([l.kind, l.rootIndex], ["loras", 0]);
 });
 
 test("downloadKindChoices: null for a loras result, or any falsy/unmapped kind -- no ambiguity there", () => {
@@ -173,8 +218,8 @@ test("resolveDownloadKind: with nothing chosen yet, the derived kind is the defa
 });
 
 test("resolveDownloadKind: an explicit choice among THIS result's own offered choices wins", () => {
-  assert.equal(resolveDownloadKind("checkpoints", "unet"), "unet");
-  assert.equal(resolveDownloadKind("unet", "checkpoints"), "checkpoints");
+  assert.equal(resolveDownloadKind("checkpoints", "unet:0"), "unet");
+  assert.equal(resolveDownloadKind("unet", "checkpoints:0"), "checkpoints");
 });
 
 test("resolveDownloadKind: a chosen kind that isn't one of this result's own choices falls back to the derived kind (e.g. a stale choice from a DIFFERENT result)", () => {
@@ -851,6 +896,91 @@ await asyncTest("owner-reported (2026-08-01): 'remove the -> models/checkpoints/
   }
 });
 
+await asyncTest("Download destinations: the modal fetches /destinations once, the card offers all three real paths, and the chosen one's root_index reaches /download/start", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  const results = [makeResult({ modelId: 81, versionId: 1, name: "Three Ways", kind: "checkpoints", type: "Checkpoint" })];
+  let destinationCalls = 0;
+  let startBody = null;
+  stubFetch(async (url, opts) => {
+    const u = String(url);
+    if (u.includes("/destinations")) {
+      destinationCalls += 1;
+      return jsonResponse({ destinations: STOCK_DESTINATIONS });
+    }
+    if (u.includes("/download/start")) {
+      startBody = JSON.parse(opts.body);
+      return jsonResponse({ reason: "started", message: "", job_id: "job-81" });
+    }
+    if (u.includes("/download/progress")) {
+      return jsonResponse({ reason: "ok", status: "downloading", bytes: 0, total: null, message: "" });
+    }
+    return jsonResponse({ reason: "ok", message: "", results, next_cursor: null, public_only: false });
+  });
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc });
+    await settle();
+    assert.equal(destinationCalls, 1, "fetched once per modal open");
+    const sel = findAll(findAll(handle.scrim, "wtn-cm-card")[0], "wtn-cm-dest-select")[0];
+    const opts = sel.children.filter((c) => c.value !== undefined && String(c.value).includes(":"));
+    assert.deepEqual(opts.map((o) => o.textContent), ["→ models/checkpoints/", "→ models/unet/", "→ models/diffusion_models/"]);
+
+    sel.value = "unet:1";
+    sel.dispatch("change", { stopPropagation() {} });
+    await settle();
+    const card = findAll(handle.scrim, "wtn-cm-card")[0];
+    findAll(card, "wtn-cm-action").find((e) => e.textContent === "↓ Download").dispatch("click", { stopPropagation() {} });
+    await settle();
+    assert.equal(startBody.kind, "unet");
+    assert.equal(startBody.root_index, 1, "the index into the server's list, never a path");
+    assert.equal(destinationCalls, 1, "still just the one fetch");
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+  }
+});
+
+await asyncTest("Download destinations: when /destinations fails the card still offers a sane two-option fallback and sends root_index 0", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  const results = [makeResult({ modelId: 82, versionId: 1, name: "Old Backend", kind: "unet", type: "Checkpoint" })];
+  let startBody = null;
+  stubFetch(async (url, opts) => {
+    const u = String(url);
+    if (u.includes("/destinations")) {
+      return { ok: false, status: 404, json: async () => { throw new Error("not json"); } };
+    }
+    if (u.includes("/download/start")) {
+      startBody = JSON.parse(opts.body);
+      return jsonResponse({ reason: "started", message: "", job_id: "job-82" });
+    }
+    if (u.includes("/download/progress")) {
+      return jsonResponse({ reason: "ok", status: "downloading", bytes: 0, total: null, message: "" });
+    }
+    return jsonResponse({ reason: "ok", message: "", results, next_cursor: null, public_only: false });
+  });
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc });
+    await settle();
+    const card = findAll(handle.scrim, "wtn-cm-card")[0];
+    const sel = findAll(card, "wtn-cm-dest-select")[0];
+    assert.equal(sel.value, "unet:0");
+    findAll(card, "wtn-cm-action").find((e) => e.textContent === "↓ Download").dispatch("click", { stopPropagation() {} });
+    await settle();
+    assert.equal(startBody.kind, "unet");
+    assert.equal(startBody.root_index, 0);
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+  }
+});
+
 await asyncTest("2026-08-05 (follow-up to a973001): a checkpoints-derived GRID CARD (not just the detail view) renders the Checkpoint/UNet destination selector above its Download button, defaulting to the derived kind and driving what /download/start actually receives", async () => {
   _resetDownloadStateForTests();
   _resetModalForTests();
@@ -875,7 +1005,7 @@ await asyncTest("2026-08-05 (follow-up to a973001): a checkpoints-derived GRID C
     const card = findAll(handle.scrim, "wtn-cm-card")[0];
     const sel = findAll(card, "wtn-cm-dest-select")[0];
     assert.ok(sel, "an ambiguous grid card must render the destination selector");
-    assert.equal(sel.value, "checkpoints", "defaults to the DERIVED kind");
+    assert.equal(sel.value, "checkpoints:0", "defaults to the DERIVED kind");
     // "above the Download button" -- DOM order controls read order in this
     // pack's own flex-column action columns (`buildDetailAction`'s own doc
     // comment makes the identical point for the detail view).
@@ -883,13 +1013,13 @@ await asyncTest("2026-08-05 (follow-up to a973001): a checkpoints-derived GRID C
     const btn = findAll(actionCol, "wtn-cm-action").find((e) => e.textContent === "↓ Download");
     assert.ok(actionCol.children.indexOf(sel) < actionCol.children.indexOf(btn), "the selector must sit ABOVE the Download button");
 
-    sel.value = "unet";
+    sel.value = "unet:0";
     sel.dispatch("change", { stopPropagation() {} });
     await settle();
 
     const cardAfter = findAll(handle.scrim, "wtn-cm-card")[0];
     const selAfter = findAll(cardAfter, "wtn-cm-dest-select")[0];
-    assert.equal(selAfter.value, "unet", "the card's own choice is retained across its re-render");
+    assert.equal(selAfter.value, "unet:0", "the card's own choice is retained across its re-render");
 
     const downloadBtn = findAll(cardAfter, "wtn-cm-action").find((e) => e.textContent === "↓ Download");
     downloadBtn.dispatch("click", { stopPropagation() {} });
@@ -916,7 +1046,7 @@ await asyncTest("2026-08-05: a unet-derived grid card ALSO renders the selector 
     const card = findAll(handle.scrim, "wtn-cm-card")[0];
     const sel = findAll(card, "wtn-cm-dest-select")[0];
     assert.ok(sel, "a unet-derived grid card must ALSO render the destination selector");
-    assert.equal(sel.value, "unet", "defaults to the DERIVED kind");
+    assert.equal(sel.value, "unet:0", "defaults to the DERIVED kind");
     handle.close();
   } finally {
     restoreFetch();
@@ -955,7 +1085,7 @@ await asyncTest("2026-08-05: choosing UNet on the grid card, then opening that m
 
     const card = findAll(handle.scrim, "wtn-cm-card")[0];
     const cardSel = findAll(card, "wtn-cm-dest-select")[0];
-    cardSel.value = "unet";
+    cardSel.value = "unet:0";
     cardSel.dispatch("change", { stopPropagation() {} });
     await settle();
 
@@ -966,7 +1096,7 @@ await asyncTest("2026-08-05: choosing UNet on the grid card, then opening that m
 
     const detailHostEl = findAll(handle.panel, "wtn-cm-detailhost")[0];
     const detailSel = findAll(detailHostEl, "wtn-cm-dest-select")[0];
-    assert.equal(detailSel.value, "unet", "opening the detail view must carry the CARD's own choice forward, not reset to the derived kind");
+    assert.equal(detailSel.value, "unet:0", "opening the detail view must carry the CARD's own choice forward, not reset to the derived kind");
 
     const downloadBtn = findAll(detailHostEl, "wtn-cm-action").find((e) => e.textContent === "↓ Download");
     downloadBtn.dispatch("click", { stopPropagation() {} });
@@ -993,12 +1123,12 @@ await asyncTest("2026-08-05: a fresh search clears the grid card's own destinati
 
     let card = findAll(handle.scrim, "wtn-cm-card")[0];
     let sel = findAll(card, "wtn-cm-dest-select")[0];
-    sel.value = "unet";
+    sel.value = "unet:0";
     sel.dispatch("change", { stopPropagation() {} });
     await settle();
     card = findAll(handle.scrim, "wtn-cm-card")[0];
     sel = findAll(card, "wtn-cm-dest-select")[0];
-    assert.equal(sel.value, "unet");
+    assert.equal(sel.value, "unet:0");
 
     // Re-run the SAME search (Search button -- a resetCursor:true search),
     // and the SAME model_id reappears (the stub always returns the same
@@ -1013,7 +1143,7 @@ await asyncTest("2026-08-05: a fresh search clears the grid card's own destinati
 
     card = findAll(handle.scrim, "wtn-cm-card")[0];
     sel = findAll(card, "wtn-cm-dest-select")[0];
-    assert.equal(sel.value, "checkpoints", "a fresh search must reset the card's own choice back to the derived kind");
+    assert.equal(sel.value, "checkpoints:0", "a fresh search must reset the card's own choice back to the derived kind");
 
     handle.close();
   } finally {
@@ -1227,6 +1357,9 @@ await asyncTest("openCivitaiModal: the rail's chip filters add, dedupe, and remo
     const u = new URL(String(url), "http://x");
     if (u.pathname.endsWith("/download/concurrency")) {
       return jsonResponse({ max_concurrent: 1 }); // the modal's on-open concurrency POST -- not a search
+    }
+    if (u.pathname.endsWith("/destinations")) {
+      return jsonResponse({ destinations: {} }); // the modal's on-open destinations GET -- not a search
     }
     queries.push(Object.fromEntries(u.searchParams.entries()));
     return jsonResponse({ reason: "ok", message: "", results: [], next_cursor: null, public_only: false });
@@ -1564,6 +1697,9 @@ await asyncTest("openCivitaiModal: typing alone fires nothing; the Search button
     if (u.pathname.endsWith("/download/concurrency")) {
       return jsonResponse({ max_concurrent: 1 }); // the modal's on-open concurrency POST -- not a search
     }
+    if (u.pathname.endsWith("/destinations")) {
+      return jsonResponse({ destinations: {} }); // the modal's on-open destinations GET -- not a search
+    }
     queries.push(Object.fromEntries(u.searchParams.entries()));
     return jsonResponse({ reason: "ok", message: "", results: [], next_cursor: null, public_only: false });
   });
@@ -1612,6 +1748,9 @@ await asyncTest("openCivitaiModal: a filter change re-searches immediately and u
     const u = new URL(String(url), "http://x");
     if (u.pathname.endsWith("/download/concurrency")) {
       return jsonResponse({ max_concurrent: 1 }); // the modal's on-open concurrency POST -- not a search
+    }
+    if (u.pathname.endsWith("/destinations")) {
+      return jsonResponse({ destinations: {} }); // the modal's on-open destinations GET -- not a search
     }
     queries.push(Object.fromEntries(u.searchParams.entries()));
     return jsonResponse({ reason: "ok", message: "", results: [], next_cursor: null, public_only: false });
@@ -1863,7 +2002,7 @@ await asyncTest("openCivitaiModal: a checkpoints-derived result's detail view re
     const sel = findAll(handle.panel, "wtn-cm-dest-select")[0];
     assert.ok(sel, "a checkpoints-derived result must render the destination SELECTOR");
     assert.equal(sel.tagName, "select");
-    assert.equal(sel.value, "checkpoints", "defaults to the DERIVED kind");
+    assert.equal(sel.value, "checkpoints:0", "defaults to the DERIVED kind");
 
     handle.close();
   } finally {
@@ -1900,7 +2039,7 @@ await asyncTest("openCivitaiModal: a unet-derived result's detail view ALSO rend
 
     const sel = findAll(handle.panel, "wtn-cm-dest-select")[0];
     assert.ok(sel, "a unet-derived result must ALSO render the destination selector -- the ambiguity runs both ways");
-    assert.equal(sel.value, "unet", "defaults to the DERIVED kind");
+    assert.equal(sel.value, "unet:0", "defaults to the DERIVED kind");
 
     handle.close();
   } finally {
@@ -1985,18 +2124,18 @@ await asyncTest("openCivitaiModal: changing the Checkpoint/UNet selector updates
     // so an unscoped query could silently grab the wrong one.
     let detailHostEl = findAll(handle.panel, "wtn-cm-detailhost")[0];
     let sel = findAll(detailHostEl, "wtn-cm-dest-select")[0];
-    assert.equal(sel.value, "checkpoints");
+    assert.equal(sel.value, "checkpoints:0");
     const selectedOptionBefore = sel.children.find((o) => o.value === sel.value);
     assert.equal(selectedOptionBefore.textContent, "→ models/checkpoints/", "the displayed path starts at the derived kind's own folder");
 
     // Switch the selection to unet.
-    sel.value = "unet";
+    sel.value = "unet:0";
     sel.dispatch("change", { stopPropagation() {} });
     await settle();
 
     detailHostEl = findAll(handle.panel, "wtn-cm-detailhost")[0];
     sel = findAll(detailHostEl, "wtn-cm-dest-select")[0];
-    assert.equal(sel.value, "unet", "the selection change is retained across the re-render");
+    assert.equal(sel.value, "unet:0", "the selection change is retained across the re-render");
     const selectedOptionAfter = sel.children.find((o) => o.value === sel.value);
     assert.equal(selectedOptionAfter.textContent, "→ models/diffusion_models/", "the displayed path updates LIVE to the newly chosen folder");
 
@@ -2046,12 +2185,12 @@ await asyncTest("openCivitaiModal: the Checkpoint/UNet choice is per-download, n
     // reason).
     let detailHostEl = findAll(handle.panel, "wtn-cm-detailhost")[0];
     let sel = findAll(detailHostEl, "wtn-cm-dest-select")[0];
-    sel.value = "unet";
+    sel.value = "unet:0";
     sel.dispatch("change", { stopPropagation() {} });
     await settle();
     detailHostEl = findAll(handle.panel, "wtn-cm-detailhost")[0];
     sel = findAll(detailHostEl, "wtn-cm-dest-select")[0];
-    assert.equal(sel.value, "unet");
+    assert.equal(sel.value, "unet:0");
 
     const backBtn = findAll(detailHostEl, "wtn-dv-back")[0];
     backBtn.dispatch("click", { stopPropagation() {} });
@@ -2063,7 +2202,7 @@ await asyncTest("openCivitaiModal: the Checkpoint/UNet choice is per-download, n
 
     detailHostEl = findAll(handle.panel, "wtn-cm-detailhost")[0];
     sel = findAll(detailHostEl, "wtn-cm-dest-select")[0];
-    assert.equal(sel.value, "checkpoints", "re-opening the detail view must reset to the DERIVED kind, never remember the earlier choice (the card's own selector was never touched in this test)");
+    assert.equal(sel.value, "checkpoints:0", "re-opening the detail view must reset to the DERIVED kind, never remember the earlier choice (the card's own selector was never touched in this test)");
 
     handle.close();
   } finally {
@@ -3279,6 +3418,174 @@ await asyncTest("Search tab with overlapping downloads: each card shows its OWN 
     _resetDownloadStateForTests();
     _resetModalForTests();
   }
+});
+
+// ---- progress ticks patch in place; they never rebuild (owner-reported: an
+// open version <select> snapped shut every poll tick) -----------------------
+function containsNode(root, target) {
+  if (root === target) {
+    return true;
+  }
+  return (root.children || []).some((c) => containsNode(c, target));
+}
+
+async function progressFixture(fn) {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  const mk = (id, name, extra = {}) => ({
+    model_id: id, primary_version_id: id, name, type: "LORA", kind: "loras", base_model: "SDXL 1.0", stats: { downloads: 0 },
+    file_name: `${name}.safetensors`, download_url: `https://civitai.com/api/download/models/${id}`, size_kb: 1, installed: false, gated: false,
+    images: [], versions: null, tags: [], triggers: [], creator: "c", ...extra,
+  });
+  const ver = (id, name) => ({
+    version_id: id, name, file_name: `${name}.safetensors`, download_url: `https://civitai.com/api/download/models/${id}`,
+    size_kb: 1, gated: false, installed: false, base_model: "SDXL 1.0", images: [], triggers: [],
+  });
+  const rA = mk(101, "Alpha", { versions: [ver(101, "v1"), ver(1011, "v2")] });
+  const rB = mk(202, "Beta");
+  const rC = mk(303, "Gamma");
+  const prog = { "m-1": { status: "downloading", bytes: 10, total: 100 }, "m-2": { status: "downloading", bytes: 20, total: 100 } };
+  let starts = 0;
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/download/concurrency")) {
+      return jsonResponse({ max_concurrent: 2 });
+    }
+    if (u.includes("/download/start")) {
+      starts += 1;
+      return jsonResponse({ reason: "started", message: "", job_id: `m-${starts}` });
+    }
+    if (u.includes("/download/progress")) {
+      const id = Object.keys(prog).find((k) => u.includes(k));
+      return jsonResponse({ reason: "ok", message: "", ...prog[id] });
+    }
+    return jsonResponse({ reason: "ok", message: "", results: [rA, rB, rC], next_cursor: null, public_only: false });
+  });
+  try {
+    const handle = openCivitaiModal({ doc: makeDocStub(), pollIntervalMs: 10 });
+    await settle();
+    const dl = () => findAll(handle.scrim, "wtn-cm-action").filter((e) => e.textContent === "↓ Download");
+    click(dl()[0]); // Alpha -> m-1
+    await settle();
+    click(dl()[0]); // Beta -> m-2
+    await settle();
+    await new Promise((r) => setTimeout(r, 40));
+    await fn({ handle, prog, rA, rB, rC });
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+  }
+}
+const tick = () => new Promise((r) => setTimeout(r, 60));
+const cardOf = (handle, name) => findAll(handle.scrim, "wtn-cm-card").find((c) => allText(c).includes(name));
+
+await asyncTest("progress tick: the SAME nodes stay in the tree (an open <select> is not replaced) while the text and bar still update", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    const card = cardOf(handle, "Alpha");
+    const sel = findAllByTag(card, "select")[0];
+    assert.ok(sel, "Alpha has a version select");
+    sel.__marker = "open";
+    const gridChildBefore = findAll(handle.scrim, "wtn-cm-card")[0];
+    assert.match(allText(card), /10%/);
+    prog["m-1"] = { status: "downloading", bytes: 55, total: 100 };
+    await tick();
+    assert.ok(containsNode(handle.scrim, sel), "the very same <select> object is still in the tree");
+    assert.equal(sel.__marker, "open");
+    assert.equal(findAll(handle.scrim, "wtn-cm-card")[0], gridChildBefore, "the card node itself was not replaced");
+    assert.ok(containsNode(card, sel));
+    // ...and the tick still UPDATED the visible numbers, on those same nodes.
+    assert.match(allText(card), /55%/);
+    assert.doesNotMatch(allText(card), /10%/);
+    assert.equal(findAll(card, "wtn-cm-bar")[0].children[0].style.width, "55%");
+  });
+});
+
+await asyncTest("progress tick for job A leaves job B's card and an idle card untouched", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    const b = cardOf(handle, "Beta");
+    const c = cardOf(handle, "Gamma");
+    const bText = allText(b);
+    const cText = allText(c);
+    const bBar = findAll(b, "wtn-cm-bar")[0].children[0];
+    prog["m-1"] = { status: "downloading", bytes: 90, total: 100 };
+    await tick();
+    assert.equal(cardOf(handle, "Beta"), b);
+    assert.equal(cardOf(handle, "Gamma"), c);
+    assert.equal(allText(b), bText, "B still shows its own 20%");
+    assert.match(allText(b), /20%/);
+    assert.equal(bBar.style.width, "20%");
+    assert.equal(allText(c), cText);
+    assert.match(allText(cardOf(handle, "Alpha")), /90%/);
+  });
+});
+
+await asyncTest("no stale writes: after a full render the in-place updater targets the CURRENT nodes, not the detached ones", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    const oldCard = cardOf(handle, "Gamma");
+    const oldAlphaLabelHost = cardOf(handle, "Alpha");
+    const oldAlphaText = findAll(oldAlphaLabelHost, "wtn-cm-sub").map((e) => e.textContent).join("|");
+    // Force a genuine full render: Gamma's own version-less Download starts job 3.
+    prog["m-3"] = { status: "downloading", bytes: 5, total: 100 };
+    const dl = findAll(handle.scrim, "wtn-cm-action").filter((e) => e.textContent === "↓ Download")[0];
+    click(dl);
+    await settle();
+    await tick();
+    const newAlpha = cardOf(handle, "Alpha");
+    assert.notEqual(newAlpha, oldAlphaLabelHost, "the start transition did a full render");
+    assert.ok(!containsNode(handle.scrim, oldAlphaLabelHost), "the old card is detached");
+    prog["m-1"] = { status: "downloading", bytes: 77, total: 100 };
+    await tick();
+    assert.match(allText(cardOf(handle, "Alpha")), /77%/, "the current card got the write");
+    assert.equal(findAll(oldAlphaLabelHost, "wtn-cm-sub").map((e) => e.textContent).join("|"), oldAlphaText, "the detached card was NOT written to");
+    assert.ok(oldCard);
+  });
+});
+
+await asyncTest("terminal transitions still re-render: ok flips the card to installed, key_required flips it to gated", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    const alpha = cardOf(handle, "Alpha");
+    const beta = cardOf(handle, "Beta");
+    prog["m-1"] = { status: "ok", bytes: 100, total: 100, message: "" };
+    prog["m-2"] = { status: "key_required", bytes: 0, total: null, message: "" };
+    await tick();
+    assert.notEqual(cardOf(handle, "Alpha"), alpha, "terminal = full render");
+    assert.ok(findAll(cardOf(handle, "Alpha"), "wtn-cm-action-installed").length === 1);
+    assert.notEqual(cardOf(handle, "Beta"), beta);
+    assert.ok(findAll(cardOf(handle, "Beta"), "wtn-cm-action-gated").length === 1);
+  });
+});
+
+await asyncTest("detail view: a progress tick keeps the detail view's nodes (host content + <select>) and patches its readout; a terminal transition repaints it", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    cardOf(handle, "Alpha").dispatch("click", { stopPropagation() {} });
+    await settle();
+    const host = findAll(handle.panel, "wtn-cm-detailhost")[0];
+    const view = host.children[0];
+    assert.ok(view, "the detail view is mounted");
+    const readout = findAll(host, "wtn-cm-actioncol-row")[0];
+    assert.ok(readout, "the detail view shows a download readout");
+    assert.match(allText(readout), /10%/);
+    const sel = findAllByTag(host, "select")[0];
+    if (sel) {
+      sel.__marker = "open";
+    }
+    prog["m-1"] = { status: "downloading", bytes: 64, total: 100 };
+    await tick();
+    assert.equal(findAll(handle.panel, "wtn-cm-detailhost")[0], host);
+    assert.equal(host.children[0], view, "the detail view root was not replaced");
+    assert.ok(containsNode(host, readout), "the readout node is the same one");
+    assert.match(allText(readout), /64%/, "...and it still updated");
+    if (sel) {
+      assert.ok(containsNode(host, sel));
+      assert.equal(sel.__marker, "open");
+    }
+    prog["m-1"] = { status: "ok", bytes: 100, total: 100, message: "" };
+    await tick();
+    assert.notEqual(host.children[0], view, "a terminal transition repaints the detail view");
+    assert.ok(findAll(host, "wtn-cm-action-installed").length >= 1);
+  });
 });
 
 console.log(`\n${count - failures}/${count} passed`);

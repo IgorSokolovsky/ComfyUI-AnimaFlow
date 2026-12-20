@@ -143,6 +143,8 @@ import {
   downloadPercent,
   downloadWasAccepted,
   isActiveDownloadStatus,
+  registerProgress,
+  patchProgress,
   downloadProgressLabel,
   subscribeDownloadState,
   getDownloadStateForKey,
@@ -170,6 +172,7 @@ import {
   cancelDownload,
   clearFinishedDownloads,
   setDownloadConcurrency,
+  fetchDestinations,
   clampDownloadConcurrency,
   DOWNLOAD_CONCURRENCY_MIN,
   DOWNLOAD_CONCURRENCY_MAX,
@@ -317,46 +320,94 @@ export function destinationLabelForKind(kind) {
   return `→ ${DEFAULT_ROOT_DISPLAY[kind] || `models/${kind}`}/`; // → models/<kind>/
 }
 
+/** A server-reported absolute directory -> the short form shown to the user:
+ * from the last `models/` segment on (`/content/ComfyUI/models/unet` ->
+ * `models/unet`), or the path as-is when it lives elsewhere (an
+ * `extra_model_paths.yaml` directory). Never throws. */
+export function displayPathForDestination(p) {
+  if (typeof p !== "string" || !p) {
+    return "";
+  }
+  const norm = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  const at = norm.lastIndexOf("/models/");
+  if (at >= 0) {
+    return norm.slice(at + 1);
+  }
+  return norm;
+}
+
+const AMBIGUOUS_KIND_ORDER = ["checkpoints", "unet"];
+
 /**
  * The Checkpoint/UNet ambiguity (owner report, `docs/lora-loader-design.md`'s
  * own "the modal is unscoped" section, checkpoint/unet subsection): many
  * models -- Anima, Qwen- and Flux-family especially -- are typed
  * `Checkpoint` on Civitai while shipping UNet-only weights, and there is NO
  * reliable API field distinguishing the two (`civitai_search.KIND_FOR_TYPE`'s
- * own docstring). Rather than guessing (a heuristic on base-model name or
- * file size would be silently wrong sometimes, which is worse than a visible
- * default), the detail view offers an explicit per-download choice, WHICH
- * DEFAULTS TO the backend's own derived kind.
+ * own docstring). Rather than guessing, the detail view offers an explicit
+ * per-download choice, WHICH DEFAULTS TO the backend's own derived kind.
  *
- * `kind` -> the two choices to offer, or `null` when there's no ambiguity to
- * resolve (a `loras` result, or a falsy/unmapped kind -- `resultKind`'s own
- * "never guess a folder" already handles the latter). The order is FIXED
- * (`checkpoints` before `unet`, matching `INSTALLED_KIND_ORDER`) regardless
- * of which of the two IS the derived kind -- offered symmetrically, since a
- * `UNet`-typed result runs the identical ambiguity the other way (task
- * brief: "symmetric is less code than a special case"). Never throws.
+ * The choices are DESTINATIONS, not kinds: ComfyUI registers several real
+ * directories under one folder key (`diffusion_models` -> `models/unet` AND
+ * `models/diffusion_models`, legacy first), so the options are every
+ * directory the server reports for `checkpoints`, then every one for `unet`
+ * -- on a stock install exactly `models/checkpoints`, `models/unet`,
+ * `models/diffusion_models`. Each is `{kind, rootIndex, label, path, value}`:
+ * `kind` + `rootIndex` go to the server (an index into ITS list, never a
+ * path), `value` is the `kind:index` string the `<select>`/state hold.
+ *
+ * `destinations` is `fetchDestinations()`'s result; when it is absent/garbage
+ * (route failed, old backend) the options fall back to one per kind at
+ * `rootIndex` 0, labelled from `DEFAULT_ROOT_DISPLAY` (a guess).
+ *
+ * `null` when there's no ambiguity to resolve (a `loras` result, or a
+ * falsy/unmapped kind). Order is fixed regardless of which kind is derived.
+ * Never throws.
  */
-export function downloadKindChoices(kind) {
-  return kind === "checkpoints" || kind === "unet" ? ["checkpoints", "unet"] : null;
+export function downloadKindChoices(kind, destinations) {
+  if (kind !== "checkpoints" && kind !== "unet") {
+    return null;
+  }
+  const out = [];
+  for (const k of AMBIGUOUS_KIND_ORDER) {
+    const dirs = destinations && typeof destinations === "object" && Array.isArray(destinations[k]) ? destinations[k] : [];
+    for (const d of dirs) {
+      if (d && Number.isInteger(d.index) && d.index >= 0 && typeof d.path === "string" && d.path) {
+        out.push({ kind: k, rootIndex: d.index, label: displayPathForDestination(d.path), path: d.path, value: `${k}:${d.index}` });
+      }
+    }
+  }
+  if (out.length > 0) {
+    return out;
+  }
+  return AMBIGUOUS_KIND_ORDER.map((k) => ({
+    kind: k, rootIndex: 0, label: DEFAULT_ROOT_DISPLAY[k] || `models/${k}`, path: "", value: `${k}:0`,
+  }));
 }
 
 /**
- * The download-kind selector's own state resolution: given the result's
- * DERIVED kind and whatever this session's already-chosen override is (or
- * `null`/undefined for "nothing chosen yet"), the kind that actually drives
- * both the `/download/start` payload and the displayed destination. Falls
- * back to the derived kind whenever the chosen one isn't one of THIS
- * result's own offered choices (covers "never chosen" and "chosen for a
- * DIFFERENT result" alike, since the caller's chosen-kind state is a single
- * variable, not keyed per result -- see `buildDetailAction`'s own comment for
- * why that's safe). Never throws.
+ * The download selector's state resolution: the DERIVED kind plus whatever
+ * `value` (`kind:index`) this session already chose (or `null`) -> the choice
+ * that drives both the `/download/start` payload (`kind`, `rootIndex`) and
+ * the displayed destination. A chosen value that isn't among THIS result's
+ * own offered choices (never chosen, or chosen for a DIFFERENT result -- the
+ * chosen-state is a single variable, see `buildDetailAction`'s comment) falls
+ * back to the first directory of the derived kind. A non-ambiguous kind
+ * resolves to `{kind, rootIndex: 0}` (the server's default root). Never throws.
  */
-export function resolveDownloadKind(derivedKind, chosenKind) {
-  const choices = downloadKindChoices(derivedKind);
-  if (choices && choices.includes(chosenKind)) {
-    return chosenKind;
+export function resolveDownloadChoice(derivedKind, chosenValue, destinations) {
+  const choices = downloadKindChoices(derivedKind, destinations);
+  if (!choices) {
+    return { kind: derivedKind, rootIndex: 0, label: destinationLabelForKind(derivedKind), path: "", value: `${derivedKind}:0` };
   }
-  return derivedKind;
+  return choices.find((c) => c.value === chosenValue)
+    || choices.find((c) => c.kind === derivedKind)
+    || choices[0];
+}
+
+/** `resolveDownloadChoice`'s kind alone (kept for callers that only need it). */
+export function resolveDownloadKind(derivedKind, chosenValue, destinations) {
+  return resolveDownloadChoice(derivedKind, chosenValue, destinations).kind;
 }
 
 /**
@@ -1147,9 +1198,9 @@ function buildDownloadKindSelect(doc, kindChoices, chosenKind, onChange) {
   dest.title = "Civitai marks this ambiguously between a full checkpoint and UNet-only weights -- choose where it actually installs.";
   for (const choice of kindChoices) {
     const opt = el(doc, "option");
-    opt.value = choice;
-    opt.textContent = destinationLabelForKind(choice);
-    if (choice === chosenKind) {
+    opt.value = choice.value;
+    opt.textContent = `→ ${choice.label}/`;
+    if (choice.value === chosenKind) {
       opt.selected = true;
     }
     dest.appendChild(opt);
@@ -1961,6 +2012,10 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   // own comment for the full reconciliation this decision makes (one
   // direction only: card -> detail, not the reverse).
   const cardChosenKinds = new Map();
+  // The server's real download directories (`fetchDestinations`), fetched
+  // once per modal open and cached here; `null` until it lands or when it
+  // failed -- `downloadKindChoices` then falls back to `DEFAULT_ROOT_DISPLAY`.
+  let destinations = null;
   const cardMessages = new Map();
   // Per-card version choice (owner, 2026-08-01: "add a version select above
   // the download button, the same per-card picker the anchored search panel
@@ -1973,6 +2028,15 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   // `lastSearchedQuery` doc comment; `null` until the trailing
   // `runSearch({resetCursor:true})` call (below) runs for the first time.
   let lastSearchedQuery = null;
+
+  // In-place progress handles (owner-reported: an open <select> snapped shut
+  // every poll tick because each tick rebuilt the whole grid). Each full
+  // render registers, per job key, the `{label, fill}` nodes it just built;
+  // a NON-terminal tick then writes into those and replaces nothing. The
+  // maps are cleared at the top of the render that owns them, so they only
+  // ever hold nodes that are currently in the tree (never a detached one).
+  const gridProgress = new Map(); // key -> [{label, fill}] (cards + the banner rows)
+  const detailProgress = new Map(); // key -> [{label, fill}] (the detail view's readout)
 
   function renderActive() {
     activeHost.innerHTML = "";
@@ -1996,6 +2060,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       const pctLabel = el(targetDoc, "span");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
+      registerProgress(gridProgress, job.key, pctLabel, fill);
       const cancelBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
@@ -2067,6 +2132,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
     sub.textContent = state === "gated" ? gatedSubtitle() : resultSubtitle(view);
     card.appendChild(sub);
 
+    let cardFill = null;
     if (state === "downloading") {
       const pct = downloadPercent(job.bytes, job.total);
       const bar = el(targetDoc, "div", "wtn-cm-bar");
@@ -2074,6 +2140,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       fill.style.width = `${pct == null ? 0 : pct}%`;
       bar.appendChild(fill);
       card.appendChild(bar);
+      cardFill = fill;
     }
 
     const msg = cardMessages.get(rKey);
@@ -2137,6 +2204,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       const pctLabel = el(targetDoc, "span", "wtn-cm-sub");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
+      registerProgress(gridProgress, rKey, pctLabel, cardFill);
       const cancelBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
@@ -2171,10 +2239,11 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       // builder the detail view's own action column uses (its own doc
       // comment); `chosenKind`, not `kind`, is what actually drives the
       // download below.
-      const kindChoices = downloadKindChoices(kind);
-      const chosenKind = resolveDownloadKind(kind, cardChosenKinds.get(result.model_id));
+      const kindChoices = downloadKindChoices(kind, destinations);
+      const chosen = resolveDownloadChoice(kind, cardChosenKinds.get(result.model_id), destinations);
+      const chosenKind = chosen.kind;
       if (kindChoices) {
-        const destSel = buildDownloadKindSelect(targetDoc, kindChoices, chosenKind, (value) => {
+        const destSel = buildDownloadKindSelect(targetDoc, kindChoices, chosen.value, (value) => {
           cardChosenKinds.set(result.model_id, value);
           renderGrid();
         });
@@ -2206,14 +2275,14 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
           triggers: view.triggers,
         };
         const resp = await startDownloadJob({
-          kind: chosenKind, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
+          kind: chosenKind, rootIndex: chosen.rootIndex, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
           key: rKey, name: view.name, civitaiMeta, previewUrl,
         }, pollIntervalMs);
         if (!downloadWasAccepted(resp)) {
           cardMessages.set(rKey, downloadStartMessage(resp));
           logSummary("Civitai browser", `download NOT started: ${view.file_name} (${resp.reason})`);
         } else {
-          logSummary("Civitai browser", `download started: ${view.file_name} (${chosenKind})`);
+          logSummary("Civitai browser", `download started: ${view.file_name} (${chosen.label})`);
         }
         renderGrid();
       });
@@ -2235,6 +2304,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
 
   function renderGrid() {
     renderGeneration += 1;
+    gridProgress.clear();
     renderActive();
     grid.innerHTML = "";
     if (loading) {
@@ -2284,6 +2354,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       renderDetailHost();
     } else {
       detailHost.innerHTML = "";
+      detailProgress.clear();
     }
   }
 
@@ -2311,6 +2382,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       const pctLabel = el(doc, "span", "wtn-cm-sub");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
+      registerProgress(detailProgress, rKey, pctLabel, null);
       const cancelBtn = el(doc, "button", "wtn-cm-action wtn-cm-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
@@ -2346,13 +2418,14 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
     // static caption every other kind (`loras`) still gets. `chosenKind` is
     // what actually drives the download's `kind` below AND the caption/select
     // text -- never just a display-only choice.
-    const kindChoices = downloadKindChoices(detailKind);
-    const chosenKind = resolveDownloadKind(detailKind, detailChosenKind);
+    const kindChoices = downloadKindChoices(detailKind, destinations);
+    const chosen = resolveDownloadChoice(detailKind, detailChosenKind, destinations);
+    const chosenKind = chosen.kind;
     // `buildDownloadKindSelect` -- the SAME DOM builder the grid card's own
     // action column uses (its own doc comment, above `buildCard`) -- keeps
     // this the ONE place the <select>'s markup exists, 2026-08-05.
     const dest = kindChoices
-      ? buildDownloadKindSelect(doc, kindChoices, chosenKind, (value) => {
+      ? buildDownloadKindSelect(doc, kindChoices, chosen.value, (value) => {
         detailChosenKind = value;
         renderDetailHost();
       })
@@ -2380,14 +2453,14 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       };
       const previewCandidates = pickThumbCandidates(view.images, levelLabelToInt(currentFilters.level));
       const resp = await startDownloadJob({
-        kind: chosenKind, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
+        kind: chosenKind, rootIndex: chosen.rootIndex, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
         key: rKey, name: view.name, civitaiMeta, previewUrl: previewCandidates.length > 0 ? previewCandidates[0] : null,
       }, pollIntervalMs);
       if (!downloadWasAccepted(resp)) {
         detailActionMessage = downloadStartMessage(resp);
         logSummary("Civitai browser", `download NOT started: ${view.file_name} (${resp.reason})`);
       } else {
-        logSummary("Civitai browser", `download started: ${view.file_name} (${chosenKind})`);
+        logSummary("Civitai browser", `download started: ${view.file_name} (${chosen.label})`);
       }
       renderDetailHost();
       renderGrid(); // keep the list's own card in sync for when the user swaps back
@@ -2414,6 +2487,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
 
   function renderDetailHost() {
     detailHost.innerHTML = "";
+    detailProgress.clear();
     if (!detailResult) {
       return;
     }
@@ -2636,6 +2710,21 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
           cardMessages.set(job.key, downloadTerminalMessage(job.status, job));
         }
       }
+    }
+    if (job && job.key && job.status && isActiveDownloadStatus(job.status)) {
+      // A progress tick: patch the nodes already on screen and replace
+      // nothing, so an open <select> / scroll position / focus survives. A
+      // full render only when this tick CHANGES a shape (the job's first
+      // tick -- its card has no progress handle yet).
+      if (!patchProgress(gridProgress, job)) {
+        renderGrid();
+      }
+      if (detailResult && !patchProgress(detailProgress, job)) {
+        if (resultKey(resolveVersionView(detailResult)) === job.key) {
+          renderDetailHost();
+        }
+      }
+      return;
     }
     renderGrid();
     if (detailResult) {
@@ -2884,6 +2973,13 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       startDownloadsPolling();
     }
   }
+  fetchDestinations().then((d) => {
+    destinations = d;
+    if (d) {
+      renderGrid();
+      renderDetailHost();
+    }
+  }).catch(() => {});
   searchTabBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     setActiveTab("search");

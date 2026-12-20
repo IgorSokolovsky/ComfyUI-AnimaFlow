@@ -91,6 +91,7 @@ const DOWNLOAD_CANCEL_URL = "/wtn/model_browser/download/cancel";
 const DOWNLOAD_JOBS_URL = "/wtn/model_browser/download/jobs";
 const DOWNLOAD_CLEAR_URL = "/wtn/model_browser/download/clear";
 const DOWNLOAD_CONCURRENCY_URL = "/wtn/model_browser/download/concurrency";
+const DESTINATIONS_URL = "/wtn/model_browser/destinations";
 const MODEL_DETAIL_URL = "/wtn/model_browser/model_detail";
 const COMMUNITY_IMAGES_URL = "/wtn/model_browser/community_images";
 
@@ -684,6 +685,25 @@ export async function searchUnscoped({ query = "", baseModels = [], modelTypes =
   }
 }
 
+/** `GET /wtn/model_browser/destinations` -- `{kind: [{index, path, label}]}`
+ * for every active kind: the directories the SERVER will actually write a
+ * download to (ComfyUI can register several under one folder key, legacy name
+ * first). Resolves to `null` on any failure (route absent on an old backend,
+ * transport error, unreadable reply) -- callers then fall back to
+ * `DEFAULT_ROOT_DISPLAY`, a guess. Never throws. */
+export async function fetchDestinations() {
+  try {
+    const r = await fetch(DESTINATIONS_URL, { cache: "no-store" });
+    const j = await r.json();
+    if (j && j.destinations && typeof j.destinations === "object") {
+      return j.destinations;
+    }
+    return null;
+  } catch (_err) {
+    return null;
+  }
+}
+
 /** `POST /wtn/model_browser/download/start` -- kicks off a server-side
  * streamed download (docs/lora-loader-design.md §9: "downloads are
  * server-side Python... this pack's frontend cannot write to `models/`
@@ -710,7 +730,7 @@ export async function searchUnscoped({ query = "", baseModels = [], modelTypes =
  * Neither is required -- a caller with nothing to send (a legacy/garbage
  * result) simply omits them, and the route's own `payload.get(...)` already
  * treats an absent key as `None`. */
-export async function startDownload({ kind, subfolder = "", filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name } = {}) {
+export async function startDownload({ kind, subfolder = "", filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name, rootIndex } = {}) {
   if (!kind || !filename || !downloadUrl) {
     return { reason: "invalid_destination", message: "Missing required download fields.", job_id: null };
   }
@@ -724,6 +744,12 @@ export async function startDownload({ kind, subfolder = "", filename, downloadUr
     }
     if (typeof name === "string" && name) {
       body.name = name;
+    }
+    // An index into `fetchDestinations`' server-built list for this kind --
+    // never a path. Omitted when unset so an old backend sees the exact
+    // payload it always did (and writes to its default root).
+    if (Number.isInteger(rootIndex)) {
+      body.root_index = rootIndex;
     }
     const r = await fetch(DOWNLOAD_START_URL, {
       method: "POST",

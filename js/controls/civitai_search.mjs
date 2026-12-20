@@ -520,7 +520,16 @@ export function injectStyles(doc) {
 // (test_civitai_search.mjs), matching every sibling in this reuse boundary.
 // ---------------------------------------------------------------------------
 
-/** `kind` -> the default DISPLAYED destination folder (§ decision 5's
+/** FALLBACK ONLY. The real destination folders come from the server
+ * (`GET /wtn/model_browser/destinations`, `civitai_api.fetchDestinations`):
+ * ComfyUI registers several directories under one folder key and the legacy
+ * one is first, so what a download writes to is install-dependent and cannot
+ * be known client-side. This map is a GUESS, used only when that route fails
+ * or an old backend is running -- and it was already wrong once (`unet` says
+ * `models/diffusion_models`, while a stock install writes to `models/unet`).
+ * Do not add new readers of it where the server's answer is available.
+ *
+ * `kind` -> the default DISPLAYED destination folder (§ decision 5's
  * "editable folder field defaulting to `models/loras`") -- kind-
  * parameterised from day one (§7a), only `loras` reachable from a live route
  * today. Falls back to the bare literal `"models"` for an unknown/future
@@ -574,6 +583,40 @@ export function downloadWasAccepted(response) {
  * mistaken for a finished one. */
 export function isActiveDownloadStatus(status) {
   return status === "queued" || status === "downloading" || status === "cancelling";
+}
+
+/** In-place progress plumbing shared by every download-aware surface (this
+ * file's picker list and detail panel, and `civitai_modal.mjs`). A full
+ * render registers `{label, fill}` per job key; a progress tick calls
+ * `patchProgress` to write the new numbers into those nodes. */
+export function registerProgress(map, key, label, fill) {
+  const entry = { label, fill };
+  const list = map.get(key);
+  if (list) {
+    list.push(entry);
+  } else {
+    map.set(key, [entry]);
+  }
+}
+
+/** Writes `job`'s progress into the nodes registered for its key. Returns
+ * `false` (touching nothing) when none are registered -- the caller's cue
+ * that the card's SHAPE must change and a full render is due. */
+export function patchProgress(map, job) {
+  const list = map.get(job && job.key);
+  if (!list || !list.length) {
+    return false;
+  }
+  const pct = downloadPercent(job.bytes, job.total);
+  for (const h of list) {
+    if (h.label) {
+      h.label.textContent = downloadProgressLabel(job);
+    }
+    if (h.fill) {
+      h.fill.style.width = `${pct == null ? 0 : pct}%`;
+    }
+  }
+  return true;
 }
 
 /** What a card/banner shows beside its bar for `job`: `"queued"` while it
@@ -1280,11 +1323,11 @@ async function _pollLoop(jobId, pollIntervalMs) {
  * own doc comment. `name` is the result's display name, which the server
  * echoes back as the job's `meta` for the Downloads tab.
  */
-export async function startDownloadJob({ kind, subfolder = "", filename, downloadUrl, sizeKb, key, civitaiMeta, previewUrl, name }, pollIntervalMs = 800) {
+export async function startDownloadJob({ kind, subfolder = "", filename, downloadUrl, sizeKb, key, civitaiMeta, previewUrl, name, rootIndex }, pollIntervalMs = 800) {
   if (key && getDownloadStateForKey(key)) {
     return { reason: "already_queued", message: "This file is already downloading or queued.", job_id: null };
   }
-  const resp = await startDownload({ kind, subfolder, filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name });
+  const resp = await startDownload({ kind, subfolder, filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name, rootIndex });
   if (downloadWasAccepted(resp) && resp.job_id) {
     const job = {
       kind, jobId: resp.job_id, key, filename, name: name || "",
@@ -1643,6 +1686,13 @@ export function openCivitaiSearch({
     return versions.find((v) => v && resultKey({ model_id: result.model_id, primary_version_id: v.version_id }) === key) || null;
   }
 
+  // In-place progress handles: every full render registers, per job key,
+  // the `{label, fill}` nodes it just built, and a NON-terminal poll tick
+  // writes into those instead of rebuilding the list (a rebuild snapped an
+  // open version <select> shut every ~800ms). Cleared at the top of the
+  // render that owns them, so they never hold a detached node.
+  const listProgress = new Map();
+
   function renderActive() {
     activeHost.innerHTML = "";
     // One banner row per tracked job -- downloads overlap now, so there can
@@ -1675,6 +1725,7 @@ export function openCivitaiSearch({
       const pctLabel = el(doc, "span");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
+      registerProgress(listProgress, job.key, pctLabel, fill);
       const cancelBtn = el(doc, "button", "wtn-cs-action wtn-cs-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
@@ -1761,6 +1812,7 @@ export function openCivitaiSearch({
     metaRow.appendChild(sub);
     meta.appendChild(metaRow);
 
+    let cardFill = null;
     if (state === "downloading") {
       const pct = downloadPercent(job.bytes, job.total);
       const bar = el(doc, "div", "wtn-cs-bar");
@@ -1768,6 +1820,7 @@ export function openCivitaiSearch({
       fill.style.width = `${pct == null ? 0 : pct}%`;
       bar.appendChild(fill);
       meta.appendChild(bar);
+      cardFill = fill;
     }
     const msg = cardMessages.get(rKey);
     // A version with no downloadable file at all (`pick_primary_file` was
@@ -1883,6 +1936,7 @@ export function openCivitaiSearch({
       const pctLabel = el(doc, "span", "wtn-cs-sub");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
+      registerProgress(listProgress, rKey, pctLabel, cardFill);
       const cancelBtn = el(doc, "button", "wtn-cs-action wtn-cs-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
@@ -1978,6 +2032,7 @@ export function openCivitaiSearch({
     // under the OLD generation) can tell it is now stale, even though the
     // old thumb box object itself may still technically be reachable.
     renderGeneration += 1;
+    listProgress.clear();
     renderActive();
     list.innerHTML = "";
     if (loading) {
@@ -2247,6 +2302,14 @@ export function openCivitaiSearch({
         cardMessages.set(job.key, downloadTerminalMessage(job.status, job));
       }
     }
+    if (job && job.key && job.status && isActiveDownloadStatus(job.status)) {
+      // A progress tick: patch what is on screen, replace nothing. Full
+      // render only when this tick changes a shape (the job's first tick).
+      if (!patchProgress(listProgress, job)) {
+        renderList();
+      }
+      return;
+    }
     renderList();
   }
   const unsubscribe = subscribeDownloadState(onDownloadStateChange);
@@ -2456,6 +2519,7 @@ export function openModelDetailPanel({
   let detailState = { status: "loading", gallery: [] };
   let closed = false;
   let actionMessage = null;
+  const panelProgress = new Map();
 
   function currentLevel() {
     return levelLabelToInt(getSetting(SETTING_IDS.CIVITAI_BROWSING_LEVEL, SETTING_DEFAULTS[SETTING_IDS.CIVITAI_BROWSING_LEVEL]));
@@ -2499,6 +2563,7 @@ export function openModelDetailPanel({
       const pctLabel = el(d, "span", "wtn-cs-sub");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
+      registerProgress(panelProgress, rKey, pctLabel, null);
       const cancelBtn = el(d, "button", "wtn-cs-action wtn-cs-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
@@ -2568,6 +2633,7 @@ export function openModelDetailPanel({
 
   function render() {
     host.innerHTML = "";
+    panelProgress.clear();
     const built = buildModelDetailView({
       doc, galleryTileWidth: DETAIL_PANEL_GALLERY_TILE_PX, communityTileWidth: DETAIL_PANEL_COMMUNITY_TILE_PX,
       fontSizePx: panelFontSizePx(),
@@ -2618,7 +2684,19 @@ export function openModelDetailPanel({
   render();
   loadDetail();
 
-  const unsubscribe = subscribeDownloadState(() => render());
+  const unsubscribe = subscribeDownloadState((job) => {
+    if (job && job.key && job.status && isActiveDownloadStatus(job.status)) {
+      // Progress tick: patch the readout in place (an open version <select>
+      // must survive). Rebuild only if this is THIS view's job and it has no
+      // readout yet (its first tick); another model's job changes nothing here.
+      if (!patchProgress(panelProgress, job)
+        && resultKey(resolveVersionView(result, currentVersionId)) === job.key) {
+        render();
+      }
+      return;
+    }
+    render();
+  });
 
   const handle = openOverlayWithZoom(ctx.getCanvasEl, doc, anchorEl, panel, "right", () => {
     closed = true;

@@ -199,7 +199,7 @@ from . import lookup as lookup_mod
 from . import model_detail as model_detail_mod
 from . import rate_limit
 from . import remove as remove_mod
-from .kinds import folder_for_kind
+from .kinds import ACTIVE_KINDS, folder_for_kind
 from .local import find_preview_path, list_models, resolve_model_path
 
 # One logger for the whole feature (`logs.py`'s own docstring) -- `search_impl`
@@ -1521,7 +1521,8 @@ def download_start_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     subfolder = payload.get("subfolder")
     source_url = payload.get("download_url")
 
-    dest_path = download.resolve_destination_path(kind, subfolder, filename)
+    # An index into `/destinations`' server-built list, never a path.
+    dest_path = download.resolve_destination_path(kind, subfolder, filename, payload.get("root_index", 0))
     if dest_path is None:
         return {"reason": "invalid_destination", "message": "That file name or destination folder isn't allowed.", "job_id": None}
 
@@ -1585,6 +1586,13 @@ def download_jobs_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     """`GET /wtn/model_browser/download/jobs`'s body -- every known job,
     newest first (`_DOWNLOAD_MANAGER.jobs`)."""
     return _DOWNLOAD_MANAGER.jobs()
+
+
+def destinations_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """`GET /wtn/model_browser/destinations` -- `{"destinations": {kind:
+    [{index, path, label}, ...]}}` for every ACTIVE kind. The client picks an
+    `index` and sends it back as `root_index` on `/download/start`."""
+    return {"destinations": {k: download.destinations_for_kind(k) for k in sorted(ACTIVE_KINDS)}}
 
 
 def download_clear_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1841,6 +1849,12 @@ try:
     async def _route_download_jobs(request):  # noqa: ANN001 - aiohttp handler signature
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, functools.partial(download_jobs_impl, {}))
+        return web.json_response(result, status=200)
+
+    @routes.get("/wtn/model_browser/destinations")
+    async def _route_destinations(request):  # noqa: ANN001 - aiohttp handler signature
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, functools.partial(destinations_impl, {}))
         return web.json_response(result, status=200)
 
     @routes.post("/wtn/model_browser/download/clear")
