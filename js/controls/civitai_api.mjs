@@ -88,6 +88,9 @@ const SEARCH_URL = "/wtn/model_browser/search";
 const DOWNLOAD_START_URL = "/wtn/model_browser/download/start";
 const DOWNLOAD_PROGRESS_URL = "/wtn/model_browser/download/progress";
 const DOWNLOAD_CANCEL_URL = "/wtn/model_browser/download/cancel";
+const DOWNLOAD_JOBS_URL = "/wtn/model_browser/download/jobs";
+const DOWNLOAD_CLEAR_URL = "/wtn/model_browser/download/clear";
+const DOWNLOAD_CONCURRENCY_URL = "/wtn/model_browser/download/concurrency";
 const MODEL_DETAIL_URL = "/wtn/model_browser/model_detail";
 const COMMUNITY_IMAGES_URL = "/wtn/model_browser/community_images";
 
@@ -686,9 +689,14 @@ export async function searchUnscoped({ query = "", baseModels = [], modelTypes =
  * server-side Python... this pack's frontend cannot write to `models/`
  * itself"). Always resolves to `{reason, message, job_id}` -- `reason` is one
  * of `invalid_kind`/`invalid_destination`/`already_installed`/`invalid_url`/
- * `too_large`/`busy`/`started` from the route itself, or this function's own
- * `offline` degrade for a transport failure. `job_id` is set ONLY when
- * `reason === "started"`; poll it via `downloadProgress` below.
+ * `too_large`/`started`/`queued`/`queue_full` from the route itself (a second
+ * download no longer gets refused with `busy` -- the server queues it), or this
+ * function's own `offline` degrade for a transport failure. `job_id` is set
+ * ONLY when `reason` is `"started"` or `"queued"`; poll it via
+ * `downloadProgress` below.
+ *
+ * `name` -- the result's display name, sent so the server hands it back as the
+ * job's `meta` (the Downloads tab names its rows from it); optional.
  *
  * `civitaiMeta`/`previewUrl` -- the sidecar-seeding fields `api.py`'s route
  * has accepted since `4965389` but `civitai_search.mjs` never actually sent
@@ -702,7 +710,7 @@ export async function searchUnscoped({ query = "", baseModels = [], modelTypes =
  * Neither is required -- a caller with nothing to send (a legacy/garbage
  * result) simply omits them, and the route's own `payload.get(...)` already
  * treats an absent key as `None`. */
-export async function startDownload({ kind, subfolder = "", filename, downloadUrl, sizeKb, civitaiMeta, previewUrl } = {}) {
+export async function startDownload({ kind, subfolder = "", filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name } = {}) {
   if (!kind || !filename || !downloadUrl) {
     return { reason: "invalid_destination", message: "Missing required download fields.", job_id: null };
   }
@@ -713,6 +721,9 @@ export async function startDownload({ kind, subfolder = "", filename, downloadUr
     }
     if (typeof previewUrl === "string" && previewUrl) {
       body.preview_url = previewUrl;
+    }
+    if (typeof name === "string" && name) {
+      body.name = name;
     }
     const r = await fetch(DOWNLOAD_START_URL, {
       method: "POST",
@@ -989,5 +1000,76 @@ export async function cancelDownload(jobId) {
     return j && typeof j === "object" ? j : { reason: "offline", message: "" };
   } catch (err) {
     return { reason: "offline", message: `Could not reach the cancel route (${err && err.message ? err.message : err}).` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The Downloads tab's own backend: the server-side job LIST plus the queue's
+// two controls. Every function resolves, never throws -- a transport failure
+// degrades to a harmless `offline` shape, same convention as the rest of this
+// file.
+// ---------------------------------------------------------------------------
+
+/** Concurrency bounds -- mirror the server's own clamp (`/download/concurrency`
+ * clamps to 1..4). `1` IS the queue: there is deliberately no separate
+ * "queue vs parallel" toggle, just this one number. */
+export const DOWNLOAD_CONCURRENCY_MIN = 1;
+export const DOWNLOAD_CONCURRENCY_MAX = 4;
+export const DOWNLOAD_CONCURRENCY_DEFAULT = 1;
+
+/** `n` as a whole number in `[MIN, MAX]`; anything non-numeric falls back to
+ * the default (`1` = queue) rather than throwing or producing `NaN`. */
+export function clampDownloadConcurrency(n) {
+  const v = Math.round(Number(n));
+  if (!Number.isFinite(v)) {
+    return DOWNLOAD_CONCURRENCY_DEFAULT;
+  }
+  return Math.max(DOWNLOAD_CONCURRENCY_MIN, Math.min(DOWNLOAD_CONCURRENCY_MAX, v));
+}
+
+/** `GET /wtn/model_browser/download/jobs` -- every job the server knows,
+ * newest first. Always resolves to `{reason: "ok"|"offline", jobs: []}`;
+ * `jobs` is always an array (garbage replies become `[]`). */
+export async function listDownloadJobs() {
+  try {
+    const r = await fetch(DOWNLOAD_JOBS_URL, { cache: "no-store" });
+    const j = await r.json();
+    if (j && Array.isArray(j.jobs)) {
+      return { reason: "ok", jobs: j.jobs };
+    }
+    return { reason: "offline", jobs: [] };
+  } catch {
+    return { reason: "offline", jobs: [] };
+  }
+}
+
+/** `POST /wtn/model_browser/download/clear` -- drops finished entries.
+ * Resolves to `{cleared: n}` (`0` on any failure). */
+export async function clearFinishedDownloads() {
+  try {
+    const r = await fetch(DOWNLOAD_CLEAR_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const j = await r.json();
+    return { cleared: j && Number.isFinite(j.cleared) ? j.cleared : 0 };
+  } catch {
+    return { cleared: 0 };
+  }
+}
+
+/** `POST /wtn/model_browser/download/concurrency` -- sets how many downloads
+ * run at once (`n` is clamped client-side first, and again by the server).
+ * Resolves to `{max_concurrent}` -- the server's own clamped value, or the
+ * client-clamped one when the route is unreachable. */
+export async function setDownloadConcurrency(n) {
+  const clamped = clampDownloadConcurrency(n);
+  try {
+    const r = await fetch(DOWNLOAD_CONCURRENCY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ n: clamped }),
+    });
+    const j = await r.json();
+    return { max_concurrent: j && Number.isFinite(j.max_concurrent) ? j.max_concurrent : clamped };
+  } catch {
+    return { max_concurrent: clamped };
   }
 }

@@ -39,6 +39,11 @@ import {
   reconcileGatedKeysOnApiKeySignature,
   subscribeDownloadState,
   getActiveDownloadState,
+  getDownloadStateForKey,
+  getActiveDownloadStates,
+  downloadWasAccepted,
+  isActiveDownloadStatus,
+  downloadProgressLabel,
   startDownloadJob,
   cancelActiveDownloadJob,
   _resetDownloadStateForTests,
@@ -444,8 +449,33 @@ test("downloadStartMessage: every documented reason gets a readable line", () =>
   assert.match(downloadStartMessage({ reason: "already_installed" }), /already/i);
   assert.match(downloadStartMessage({ reason: "invalid_destination" }), /destination/i);
   assert.match(downloadStartMessage({ reason: "too_large", message: "This file exceeds the cap." }), /cap/i);
-  assert.match(downloadStartMessage({ reason: "busy" }), /already running/i);
   assert.match(downloadStartMessage({ reason: "key_required" }), /API key/i);
+});
+
+test("downloadStartMessage: queued and queue_full get their own wording; busy is gone (a legacy busy reply falls back to the server's own message)", () => {
+  assert.match(downloadStartMessage({ reason: "queued" }), /queued/i);
+  assert.match(downloadStartMessage({ reason: "queue_full" }), /queue is full/i);
+  assert.match(downloadStartMessage({ reason: "already_queued" }), /already downloading or queued/i);
+  assert.equal(downloadStartMessage({ reason: "busy", message: "legacy text" }), "legacy text");
+  assert.doesNotMatch(downloadStartMessage({ reason: "busy" }), /already running/i);
+});
+
+test("downloadWasAccepted / isActiveDownloadStatus / downloadProgressLabel: queued is accepted, in flight and labelled 'queued'", () => {
+  assert.equal(downloadWasAccepted({ reason: "started" }), true);
+  assert.equal(downloadWasAccepted({ reason: "queued" }), true);
+  assert.equal(downloadWasAccepted({ reason: "queue_full" }), false);
+  assert.equal(downloadWasAccepted({ reason: "already_installed" }), false);
+  assert.equal(downloadWasAccepted(null), false);
+  for (const s of ["queued", "downloading", "cancelling"]) {
+    assert.equal(isActiveDownloadStatus(s), true, s);
+  }
+  for (const s of ["ok", "error", "cancelled", "key_required", "garbage", null, undefined]) {
+    assert.equal(isActiveDownloadStatus(s), false, String(s));
+  }
+  assert.equal(downloadProgressLabel({ status: "queued", bytes: 0, total: null }), "queued");
+  assert.equal(downloadProgressLabel({ status: "downloading", bytes: 50, total: 100 }), "50%");
+  assert.equal(downloadProgressLabel({ status: "downloading", bytes: 5, total: null }), "…");
+  assert.equal(downloadProgressLabel(null), "…");
 });
 
 test("downloadTerminalMessage: every terminal status gets a readable line", () => {
@@ -721,22 +751,124 @@ await asyncTest("startDownloadJob: posts download/start, tracks the job, and not
   }
 });
 
-await asyncTest("startDownloadJob: a SECOND call while one is already running answers 'busy' LOCALLY -- no second network call", async () => {
+await asyncTest("startDownloadJob: a SECOND download is accepted (queued/started), tracked as its OWN job -- never refused with busy", async () => {
   _resetDownloadStateForTests();
   let startCalls = 0;
   stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/download/start")) {
+      startCalls += 1;
+      return startCalls === 1
+        ? jsonResponse({ reason: "started", message: "", job_id: "job-2a" })
+        : jsonResponse({ reason: "queued", message: "", job_id: "job-2b" });
+    }
+    const queued = u.includes("job-2b");
+    return jsonResponse({ reason: "ok", status: queued ? "queued" : "downloading", bytes: 0, total: null, message: "" });
+  });
+  try {
+    const first = await startDownloadJob({ kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x", key: "1:1", name: "A" }, 5000);
+    const second = await startDownloadJob({ kind: "loras", filename: "b.safetensors", downloadUrl: "https://civitai.com/y", key: "2:2", name: "B" }, 5000);
+    assert.equal(first.reason, "started");
+    assert.equal(second.reason, "queued");
+    assert.equal(startCalls, 2, "both reached the server -- no local refusal");
+    assert.equal(getDownloadStateForKey("1:1").status, "downloading");
+    assert.equal(getDownloadStateForKey("2:2").status, "queued");
+    assert.equal(getDownloadStateForKey("2:2").jobId, "job-2b");
+    assert.equal(getActiveDownloadStates().length, 2);
+    assert.equal(getDownloadStateForKey("9:9"), null);
+    assert.equal(getDownloadStateForKey(""), null);
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+await asyncTest("startDownloadJob: queue_full tracks nothing; the same key again is answered locally (already_queued), no second network call", async () => {
+  _resetDownloadStateForTests();
+  let startCalls = 0;
+  let mode = "started";
+  stubFetch(async (url) => {
     if (String(url).includes("/download/start")) {
       startCalls += 1;
-      return jsonResponse({ reason: "started", message: "", job_id: "job-2" });
+      return mode === "full"
+        ? jsonResponse({ reason: "queue_full", message: "", job_id: null })
+        : jsonResponse({ reason: "started", message: "", job_id: "job-qf" });
     }
     return jsonResponse({ reason: "ok", status: "downloading", bytes: 0, total: null, message: "" });
   });
   try {
+    mode = "full";
+    const full = await startDownloadJob({ kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x", key: "1:1" }, 5000);
+    assert.equal(full.reason, "queue_full");
+    assert.equal(getActiveDownloadStates().length, 0, "a refused start must never leave a phantom job");
+    mode = "started";
+    await startDownloadJob({ kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x", key: "1:1" }, 5000);
+    const dup = await startDownloadJob({ kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x", key: "1:1" }, 5000);
+    assert.equal(dup.reason, "already_queued");
+    assert.equal(startCalls, 2);
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+await asyncTest("startDownloadJob: sends the result name in the /download/start payload (it comes back as the job's meta)", async () => {
+  _resetDownloadStateForTests();
+  let body = null;
+  stubFetch(async (url, init) => {
+    if (String(url).includes("/download/start")) {
+      body = JSON.parse(init.body);
+      return jsonResponse({ reason: "started", message: "", job_id: "job-nm" });
+    }
+    return jsonResponse({ reason: "ok", status: "downloading", bytes: 0, total: null, message: "" });
+  });
+  try {
+    await startDownloadJob({ kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x", key: "1:1", name: "Pretty Name" }, 5000);
+    assert.equal(body.name, "Pretty Name");
+    assert.equal(body.filename, "a.safetensors");
+    assert.equal(body.kind, "loras");
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+await asyncTest("overlapping downloads: each job's poll updates ONLY its own state, and a terminal notify names the job that finished", async () => {
+  _resetDownloadStateForTests();
+  const jobs = { "job-a": 0, "job-b": 0 };
+  let n = 0;
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/download/start")) {
+      n += 1;
+      return jsonResponse({ reason: "started", message: "", job_id: n === 1 ? "job-a" : "job-b" });
+    }
+    const id = u.includes("job-a") ? "job-a" : "job-b";
+    jobs[id] += 1;
+    if (id === "job-a") {
+      return jsonResponse({ reason: "ok", status: "downloading", bytes: 10, total: 100, message: "" });
+    }
+    return jsonResponse({ reason: "ok", status: jobs[id] > 1 ? "error" : "downloading", bytes: 90, total: 100, message: "disk full" });
+  });
+  try {
+    const seen = [];
+    const unsub = subscribeDownloadState((j) => {
+      if (j) {
+        seen.push(`${j.jobId}:${j.status}`);
+      }
+    });
     await startDownloadJob({ kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x", key: "1:1" }, 5);
-    assert.equal(startCalls, 1);
-    const second = await startDownloadJob({ kind: "loras", filename: "b.safetensors", downloadUrl: "https://civitai.com/y", key: "2:2" }, 5);
-    assert.equal(second.reason, "busy");
-    assert.equal(startCalls, 1, "the second call must never even reach the network -- answered locally");
+    await startDownloadJob({ kind: "loras", filename: "b.safetensors", downloadUrl: "https://civitai.com/y", key: "2:2" }, 5);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // job-b reached its terminal (error) and was dropped; job-a is untouched.
+    assert.equal(getDownloadStateForKey("2:2"), null);
+    const a = getDownloadStateForKey("1:1");
+    assert.ok(a, "job-a is still tracked");
+    assert.equal(a.bytes, 10);
+    assert.equal(a.total, 100);
+    assert.ok(seen.includes("job-b:error"), "the terminal transition was attributed to job-b");
+    assert.ok(!seen.includes("job-a:error"));
+    unsub();
   } finally {
     restoreFetch();
     _resetDownloadStateForTests();
@@ -1441,7 +1573,7 @@ await asyncTest("openCivitaiSearch: omits preview_url entirely when nothing pass
   }
 });
 
-await asyncTest("openCivitaiSearch: a download/start failure (e.g. 'busy') shows a readable message under the card, never a silent no-op", async () => {
+await asyncTest("openCivitaiSearch: a download/start failure (e.g. 'queue_full') shows a readable message under the card, never a silent no-op", async () => {
   _resetDownloadStateForTests();
   const result = makeResult({ modelId: 5, versionId: 5, name: "Busy LoRA" });
   stubFetch(async (url) => {
@@ -1450,7 +1582,7 @@ await asyncTest("openCivitaiSearch: a download/start failure (e.g. 'busy') shows
       return jsonResponse({ reason: "ok", message: "", results: [result], next_cursor: null, public_only: false });
     }
     if (u.includes("/download/start")) {
-      return jsonResponse({ reason: "busy", message: "Another download is already in progress.", job_id: null });
+      return jsonResponse({ reason: "queue_full", message: "", job_id: null });
     }
     throw new Error(`unexpected fetch: ${u}`);
   });
@@ -1462,8 +1594,60 @@ await asyncTest("openCivitaiSearch: a download/start failure (e.g. 'busy') shows
     const downloadBtn = findAll(handle.overlay, "wtn-cs-action").find((e) => e.textContent === "↓ Download");
     downloadBtn.dispatch("click", { stopPropagation() {} });
     await settle();
-    assert.match(textOf(handle.overlay), /already running/i);
+    assert.match(textOf(handle.overlay), /queue is full/i);
     assert.equal(getActiveDownloadState(), null, "a failed start must never leave a phantom active job behind");
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+await asyncTest("openCivitaiSearch: two OVERLAPPING downloads -- each card shows ITS OWN progress, the second Download is not disabled, and a queued card says so", async () => {
+  _resetDownloadStateForTests();
+  const r1 = makeResult({ modelId: 11, versionId: 11, name: "First LoRA" });
+  const r2 = makeResult({ modelId: 22, versionId: 22, name: "Second LoRA" });
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/search")) {
+      return jsonResponse({ reason: "ok", message: "", results: [r1, r2], next_cursor: null, public_only: false });
+    }
+    if (u.includes("/download/start")) {
+      const first = !getActiveDownloadState();
+      return jsonResponse({ reason: first ? "started" : "queued", message: "", job_id: first ? "ov-1" : "ov-2" });
+    }
+    if (u.includes("/download/progress")) {
+      return u.includes("ov-1")
+        ? jsonResponse({ reason: "ok", status: "downloading", bytes: 40, total: 100, message: "" })
+        : jsonResponse({ reason: "ok", status: "queued", bytes: 0, total: null, message: "" });
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  });
+  try {
+    const doc = makeDocStub();
+    const anchor = doc.createElement("button");
+    const handle = openCivitaiSearch({ ctx: { doc, getCanvasEl: () => null }, anchorEl: anchor, kind: "loras", pollIntervalMs: 10 });
+    await settle();
+    const dlButtons = () => findAll(handle.overlay, "wtn-cs-action").filter((e) => e.textContent === "↓ Download");
+    assert.equal(dlButtons().length, 2);
+    dlButtons()[0].dispatch("click", { stopPropagation() {} });
+    await settle();
+    const second = dlButtons();
+    assert.equal(second.length, 1, "the first card flipped to its progress state");
+    assert.ok(!second[0].disabled, "a running download must NOT disable the other card's Download -- the server queues it");
+    second[0].dispatch("click", { stopPropagation() {} });
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const cards = findAll(handle.overlay, "wtn-cs-card");
+    assert.equal(cards.length, 2);
+    const t0 = textOf(cards[0]);
+    const t1 = textOf(cards[1]);
+    assert.match(t0, /First LoRA/);
+    assert.match(t0, /40%/, "card 1 shows ITS OWN job's progress");
+    assert.doesNotMatch(t0, /queued/);
+    assert.match(t1, /Second LoRA/);
+    assert.match(t1, /queued/, "card 2 shows that it is queued");
+    assert.doesNotMatch(t1, /40%/, "card 2 must not show card 1's progress");
     handle.close();
   } finally {
     restoreFetch();

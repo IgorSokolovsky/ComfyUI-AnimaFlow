@@ -65,21 +65,27 @@ const DIALOG_EXCLUDED_IDS = [
   SETTING_IDS.CIVITAI_SEARCH_NSFW,
   SETTING_IDS.CIVITAI_MODAL_BASE_MODELS,
   SETTING_IDS.CIVITAI_MODAL_MODEL_TYPES,
+  SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY, // Downloads tab rail is its only editor
 ];
 
-test("SETTING_IDS/SETTING_DEFAULTS both declare exactly twenty-one ids", () => {
-  assert.equal(Object.keys(SETTING_IDS).length, 21);
+test("SETTING_IDS/SETTING_DEFAULTS both declare exactly twenty-two ids", () => {
+  assert.equal(Object.keys(SETTING_IDS).length, 22);
   assert.deepEqual(Object.keys(SETTING_DEFAULTS).sort(), Object.values(SETTING_IDS).sort());
 });
 
-test("ANIMAFLOW_SETTINGS declares exactly eighteen dialog rows -- every registered id EXCEPT the three internal/superseded ones", () => {
+test("ANIMAFLOW_SETTINGS declares exactly eighteen dialog rows -- every registered id EXCEPT the four internal/superseded ones", () => {
   assert.equal(ANIMAFLOW_SETTINGS.length, 18);
   const ids = ANIMAFLOW_SETTINGS.map((s) => s.id).sort();
   const expected = Object.values(SETTING_IDS).filter((id) => !DIALOG_EXCLUDED_IDS.includes(id)).sort();
   assert.deepEqual(ids, expected);
 });
 
-test("the three dialog-excluded ids are NOT in ANIMAFLOW_SETTINGS, but ARE still real SETTING_IDS/SETTING_DEFAULTS entries", () => {
+test("CIVITAI_DOWNLOAD_CONCURRENCY: id in the Controls namespace, default 1 (= the queue)", () => {
+  assert.equal(SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY, "AnimaFlow.Controls.CivitaiDownloadConcurrency");
+  assert.equal(SETTING_DEFAULTS[SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY], 1);
+});
+
+test("the four dialog-excluded ids are NOT in ANIMAFLOW_SETTINGS, but ARE still real SETTING_IDS/SETTING_DEFAULTS entries", () => {
   for (const id of DIALOG_EXCLUDED_IDS) {
     assert.ok(!ANIMAFLOW_SETTINGS.some((s) => s.id === id), `${id} must not have a dialog row`);
     assert.ok(Object.values(SETTING_IDS).includes(id), `${id} must still be a registered SETTING_IDS entry`);

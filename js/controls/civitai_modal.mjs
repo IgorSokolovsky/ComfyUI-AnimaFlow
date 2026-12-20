@@ -21,10 +21,11 @@
  *     (`resolveVersionView`/`resultCardState`/`resultBaseModel`/
  *     `resultSubtitle`/`gatedSubtitle`/`resultKey`/`appendDedupedResults`/
  *     `searchReasonMessage`/`downloadStartMessage`/`downloadTerminalMessage`),
- *     its module-level DOWNLOAD-JOB SINGLETON (`startDownloadJob`/
+ *     its module-level DOWNLOAD-JOB state (`startDownloadJob`/
  *     `cancelActiveDownloadJob`/`subscribeDownloadState`/
- *     `getActiveDownloadState`) -- so "one download at a time, server-side"
- *     (§9) holds ACROSS every surface, not just within one -- and its
+ *     `getDownloadStateForKey`/`getActiveDownloadStates`) -- one map of
+ *     in-flight jobs shared ACROSS every surface (the server queues, so
+ *     downloads overlap; each card looks up ITS OWN job by result key) -- and its
  *     session-gated-key learning (`markResultGated`/`apiKeySignature`/
  *     `reconcileGatedKeysOnApiKeySignature`/`sessionGatedKeys`, BUG F). None
  *     of `civitai_search.mjs`'s own behaviour changes because this file
@@ -140,8 +141,12 @@ import {
   downloadStartMessage,
   downloadTerminalMessage,
   downloadPercent,
+  downloadWasAccepted,
+  isActiveDownloadStatus,
+  downloadProgressLabel,
   subscribeDownloadState,
-  getActiveDownloadState,
+  getDownloadStateForKey,
+  getActiveDownloadStates,
   startDownloadJob,
   cancelActiveDownloadJob,
   markResultGated,
@@ -161,6 +166,13 @@ import {
   deleteModel,
   thumbUrl,
   lookupInfo,
+  listDownloadJobs,
+  cancelDownload,
+  clearFinishedDownloads,
+  setDownloadConcurrency,
+  clampDownloadConcurrency,
+  DOWNLOAD_CONCURRENCY_MIN,
+  DOWNLOAD_CONCURRENCY_MAX,
 } from "./civitai_api.mjs";
 import { Z_MODAL } from "../shared/z_layers.mjs";
 // "The detail view" -- one component, mounted twice (this modal's own
@@ -175,7 +187,7 @@ import { buildModelDetailView, createLoadGate } from "./model_detail_view.mjs";
 // renders (§1a-vii's "one setting, one rule"); neither import makes this
 // file any less track-agnostic (`model_picker.mjs` is itself one of the
 // reuse-boundary files, `civitai_api.mjs`'s own top doc comment).
-import { displayRowName, metaLineFor } from "./model_picker.mjs";
+import { displayRowName, metaLineFor, formatFileSize } from "./model_picker.mjs";
 // The type-to-confirm delete dialog -- already built, wired here rather than
 // rebuilt (task brief: "both exist; wire them, do not rebuild them").
 // `lookupStateView` -- the ⓘ panel's own notfound/offline WORDING (§7e),
@@ -481,6 +493,127 @@ export function installedSections(modelsByKind, enabledKinds, sortBy) {
 }
 
 // ---------------------------------------------------------------------------
+// The Downloads tab -- a THIRD top-level tab, peer of Search and Installed,
+// listing every job the server's download queue knows. Like the Installed
+// tab, every helper below is pure (no DOM) so the grouping/sorting/wording
+// decisions are directly testable without a stub DOM.
+// ---------------------------------------------------------------------------
+
+/** The statuses the server's job list can carry (`download/jobs`), in the
+ * order the tab groups them: running first, then waiting, then every
+ * finished kind. A plain top-level constant, same convention as
+ * `INSTALLED_KIND_ORDER`. */
+export const DOWNLOAD_STATUS_ORDER = ["downloading", "queued", "ok", "error", "cancelled"];
+
+/** Each status's display word. */
+export const DOWNLOAD_STATUS_LABELS = { downloading: "Downloading", queued: "Queued", ok: "Done", error: "Failed", cancelled: "Cancelled" };
+
+/** The group headings, in display order. `finished` folds `ok`/`error`/
+ * `cancelled` AND any status this client doesn't recognise -- an unknown
+ * status is never hidden, it just sorts with the finished rows. */
+export const DOWNLOAD_GROUP_ORDER = ["downloading", "queued", "finished"];
+export const DOWNLOAD_GROUP_LABELS = { downloading: "Downloading", queued: "Queued", finished: "Finished" };
+
+/** The values the rail's "Concurrent downloads" select offers: 1..4.
+ * `1` IS the queue -- one download at a time, the rest wait their turn --
+ * and anything above it runs that many in parallel. Deliberately ONE number
+ * rather than a "queue vs parallel" toggle plus a count: the toggle's "queue"
+ * position would just be `1` again. Mirrors the server's own 1..4 clamp
+ * (`civitai_api.mjs`'s `clampDownloadConcurrency`). */
+export const DOWNLOAD_CONCURRENCY_OPTIONS = Array.from(
+  { length: DOWNLOAD_CONCURRENCY_MAX - DOWNLOAD_CONCURRENCY_MIN + 1 },
+  (_, i) => DOWNLOAD_CONCURRENCY_MIN + i,
+);
+
+/** The select's own wording for a concurrency value -- `1` says what it IS. */
+export function downloadConcurrencyLabel(n) {
+  return n === 1 ? "1 — queue (one at a time)" : `${n} at once`;
+}
+
+function _num(v) {
+  return Number.isFinite(v) ? v : 0;
+}
+
+/**
+ * One job (as `download/jobs` returns it) as a flat row view-model. Never
+ * throws on a garbage job: a missing/odd `status` becomes `"unknown"` with an
+ * honest "Unknown (<raw>)" label rather than a blank, and a missing `meta`
+ * falls back to the job id for a name.
+ */
+export function downloadJobRow(job) {
+  const j = job && typeof job === "object" ? job : {};
+  const meta = j.meta && typeof j.meta === "object" ? j.meta : {};
+  const rawStatus = typeof j.status === "string" ? j.status : "";
+  const known = DOWNLOAD_STATUS_ORDER.includes(rawStatus);
+  const status = known ? rawStatus : "unknown";
+  const jobId = typeof j.job_id === "string" ? j.job_id : "";
+  const name = [meta.name, meta.filename, jobId].find((v) => typeof v === "string" && v.trim()) || "(unnamed)";
+  const kind = typeof meta.kind === "string" ? meta.kind : "";
+  const bytes = Number.isFinite(j.bytes) && j.bytes >= 0 ? j.bytes : 0;
+  const total = Number.isFinite(j.total) && j.total > 0 ? j.total : null;
+  const active = status === "downloading" || status === "queued";
+  const pct = status === "downloading" && total ? downloadPercent(bytes, total) : null;
+  let progressText = "";
+  if (status === "downloading") {
+    progressText = total ? `${formatFileSize(bytes)} / ${formatFileSize(total)}` : formatFileSize(bytes);
+  } else if (status === "ok" && total) {
+    progressText = formatFileSize(total);
+  }
+  const serverMessage = typeof j.message === "string" ? j.message : "";
+  const message = active ? "" : serverMessage || downloadTerminalMessage(status, j);
+  return {
+    jobId,
+    name,
+    kind,
+    kindLabel: INSTALLED_KIND_LABELS[kind] || kind,
+    status,
+    statusLabel: known ? DOWNLOAD_STATUS_LABELS[status] : (rawStatus ? `Unknown (${rawStatus})` : "Unknown"),
+    active,
+    cancellable: active,
+    pct,
+    progressText,
+    message,
+    _sort: { created: _num(j.created_at), started: _num(j.started_at), finished: _num(j.finished_at) },
+  };
+}
+
+/**
+ * The Downloads tab's own view model: the job list grouped into
+ * `downloading` -> `queued` -> `finished`, empty groups omitted (an empty
+ * result means "no downloads" -- the caller renders its quiet empty line).
+ * Active and queued sit ABOVE finished; within a group: running and queued
+ * oldest-first (queue order -- the next to start is on top), finished
+ * newest-first. Ties keep the server's own order (newest first). Never
+ * throws on garbage input.
+ */
+export function downloadSections(jobs) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  const groups = { downloading: [], queued: [], finished: [] };
+  list.forEach((job, index) => {
+    if (!job || typeof job !== "object") {
+      return;
+    }
+    const row = downloadJobRow(job);
+    row._index = index;
+    groups[row.status === "downloading" || row.status === "queued" ? row.status : "finished"].push(row);
+  });
+  const byKey = (key, dir) => (a, b) => (dir * (a._sort[key] - b._sort[key])) || (a._index - b._index);
+  groups.downloading.sort(byKey("created", 1));
+  groups.queued.sort(byKey("created", 1));
+  groups.finished.sort((a, b) => {
+    const fa = a._sort.finished || a._sort.created;
+    const fb = b._sort.finished || b._sort.created;
+    return (fb - fa) || (a._index - b._index);
+  });
+  return DOWNLOAD_GROUP_ORDER.filter((id) => groups[id].length).map((id) => ({
+    id,
+    label: DOWNLOAD_GROUP_LABELS[id],
+    count: groups[id].length,
+    rows: groups[id],
+  }));
+}
+
+// ---------------------------------------------------------------------------
 // CSS -- 90% viewport, centred, over a scrim (deliberately NOT the Rule
 // Builder's own full-bleed `position: fixed; inset: 0` geometry -- see
 // `openCivitaiModal`'s own doc comment for why that distinction is load-
@@ -767,6 +900,23 @@ ${THUMB_SKELETON_CSS}
    (2026-08-03, renderInstalledLookupHost) -- a plain, minimal box, since
    this is a rarer, transient state (a file with no sidecar yet), not the
    full detail view. */
+/* The Downloads tab -- one row per job. Reuses .wtn-cm-bar for progress. */
+.wtn-cm-dl-row {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; margin-bottom: 8px;
+  border: 1px solid var(--wtn-line, ${TOKENS.line}); border-radius: 10px;
+  background: var(--wtn-surface, ${TOKENS.surface});
+}
+.wtn-cm-dl-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wtn-cm-dl-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtn-cm-dl-status { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); }
+.wtn-cm-dl-status-downloading { color: var(--wtn-accent, ${TOKENS.accent}); }
+.wtn-cm-dl-status-ok { color: var(--wtn-ok, ${TOKENS.ok}); }
+.wtn-cm-dl-status-error { color: var(--wtn-bad, ${TOKENS.bad}); }
+.wtn-cm-dl-status-queued { color: var(--wtn-warn, ${TOKENS.warn}); }
+.wtn-cm-dl-progress { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); }
+.wtn-cm-dl-msg { font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); }
+.wtn-cm-dl-hint { font-size: 11.5px; color: var(--wtn-ink-faint, ${TOKENS.inkFaint}); margin-top: 6px; line-height: 1.4; }
+.wtn-cm-dl-clear { width: 100%; }
 .wtn-cm-lookupbox { display: flex; flex-direction: column; gap: 8px; padding: 16px; max-width: 480px; }
 .wtn-cm-lookup-headline { font-weight: 600; font-size: 13px; }
 .wtn-cm-lookup-why { font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); }
@@ -1080,6 +1230,10 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   installedTabBtn.type = "button";
   installedTabBtn.textContent = "Installed";
   tabStrip.appendChild(installedTabBtn);
+  const downloadsTabBtn = el(targetDoc, "button", "wtn-cm-tab");
+  downloadsTabBtn.type = "button";
+  downloadsTabBtn.textContent = "Downloads";
+  tabStrip.appendChild(downloadsTabBtn);
   head.appendChild(tabStrip);
   const closeBtn = el(targetDoc, "button", "wtn-cm-close");
   closeBtn.type = "button";
@@ -1822,32 +1976,36 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
 
   function renderActive() {
     activeHost.innerHTML = "";
-    const job = getActiveDownloadState();
-    if (!job || results.some((r) => resultKey(resolveVersionView(r)) === job.key)) {
-      return;
+    // One banner row per tracked job whose own card isn't visible in the
+    // current results (downloads overlap now -- there can be several).
+    const shownKeys = new Set(results.map((r) => resultKey(resolveVersionView(r))));
+    for (const job of getActiveDownloadStates()) {
+      if (shownKeys.has(job.key)) {
+        continue;
+      }
+      const row = el(targetDoc, "div", "wtn-cm-active");
+      const label = el(targetDoc, "span");
+      label.textContent = `${job.status === "queued" ? "Queued" : "Downloading"} ${job.filename || "…"}`;
+      row.appendChild(label);
+      const pct = downloadPercent(job.bytes, job.total);
+      const bar = el(targetDoc, "div", "wtn-cm-bar");
+      const fill = el(targetDoc, "i");
+      fill.style.width = `${pct == null ? 0 : pct}%`;
+      bar.appendChild(fill);
+      row.appendChild(bar);
+      const pctLabel = el(targetDoc, "span");
+      pctLabel.textContent = downloadProgressLabel(job);
+      row.appendChild(pctLabel);
+      const cancelBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-action-cancel");
+      cancelBtn.type = "button";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        cancelActiveDownloadJob(job.jobId);
+      });
+      row.appendChild(cancelBtn);
+      activeHost.appendChild(row);
     }
-    const row = el(targetDoc, "div", "wtn-cm-active");
-    const label = el(targetDoc, "span");
-    label.textContent = `Downloading ${job.filename || "…"}`;
-    row.appendChild(label);
-    const pct = downloadPercent(job.bytes, job.total);
-    const bar = el(targetDoc, "div", "wtn-cm-bar");
-    const fill = el(targetDoc, "i");
-    fill.style.width = `${pct == null ? 0 : pct}%`;
-    bar.appendChild(fill);
-    row.appendChild(bar);
-    const pctLabel = el(targetDoc, "span");
-    pctLabel.textContent = pct == null ? "…" : `${pct}%`;
-    row.appendChild(pctLabel);
-    const cancelBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-action-cancel");
-    cancelBtn.type = "button";
-    cancelBtn.textContent = "Cancel";
-    cancelBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      cancelActiveDownloadJob();
-    });
-    row.appendChild(cancelBtn);
-    activeHost.appendChild(row);
   }
 
   function buildCard(result) {
@@ -1865,7 +2023,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
 
     const card = el(targetDoc, "div", "wtn-cm-card");
     const rKey = resultKey(view);
-    const job = getActiveDownloadState();
+    const job = getDownloadStateForKey(rKey); // THIS card's own job, never "the" active one
     const state = resultCardState(view, job, sessionGatedKeys());
 
     const levelInt = levelLabelToInt(currentFilters.level);
@@ -1975,17 +2133,16 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       badgeEl.textContent = "✓ installed"; // ✓ installed
       actionCol.appendChild(badgeEl);
     } else if (state === "downloading") {
-      const pct = downloadPercent(job.bytes, job.total);
       const row = el(targetDoc, "div", "wtn-cm-actioncol-row");
       const pctLabel = el(targetDoc, "span", "wtn-cm-sub");
-      pctLabel.textContent = pct == null ? "…" : `${pct}%`;
+      pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
       const cancelBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
       cancelBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        cancelActiveDownloadJob();
+        cancelActiveDownloadJob(job.jobId);
       });
       row.appendChild(cancelBtn);
       actionCol.appendChild(row);
@@ -2029,10 +2186,10 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       if (missingFile) {
         btn.disabled = true;
         btn.title = "No downloadable file for this version.";
-      } else if (job) {
-        btn.disabled = true;
-        btn.title = "Another download is already running.";
       }
+      // (Another download running does NOT disable this -- the server queues
+      // a second one; the old "disable rather than round-trip to `busy`"
+      // guard went away with `busy`.)
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
         if (missingFile) {
@@ -2050,9 +2207,9 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
         };
         const resp = await startDownloadJob({
           kind: chosenKind, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
-          key: rKey, civitaiMeta, previewUrl,
+          key: rKey, name: view.name, civitaiMeta, previewUrl,
         }, pollIntervalMs);
-        if (resp.reason !== "started") {
+        if (!downloadWasAccepted(resp)) {
           cardMessages.set(rKey, downloadStartMessage(resp));
           logSummary("Civitai browser", `download NOT started: ${view.file_name} (${resp.reason})`);
         } else {
@@ -2133,7 +2290,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   function buildDetailAction(doc, view, result) {
     const rKey = resultKey(view);
     const detailKind = resultKind(result);
-    const job = getActiveDownloadState();
+    const job = getDownloadStateForKey(rKey);
     const state = resultCardState(view, job, sessionGatedKeys());
     const wrap = el(doc, "div", "wtn-cm-actioncol");
 
@@ -2150,17 +2307,16 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       return wrap;
     }
     if (state === "downloading") {
-      const pct = downloadPercent(job.bytes, job.total);
       const row = el(doc, "div", "wtn-cm-actioncol-row");
       const pctLabel = el(doc, "span", "wtn-cm-sub");
-      pctLabel.textContent = pct == null ? "…" : `${pct}%`;
+      pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
       const cancelBtn = el(doc, "button", "wtn-cm-action wtn-cm-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
       cancelBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        cancelActiveDownloadJob();
+        cancelActiveDownloadJob(job.jobId);
       });
       row.appendChild(cancelBtn);
       wrap.appendChild(row);
@@ -2211,9 +2367,6 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
     if (missingFile) {
       btn.disabled = true;
       btn.title = "No downloadable file for this version.";
-    } else if (job) {
-      btn.disabled = true;
-      btn.title = "Another download is already running.";
     }
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -2228,9 +2381,9 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       const previewCandidates = pickThumbCandidates(view.images, levelLabelToInt(currentFilters.level));
       const resp = await startDownloadJob({
         kind: chosenKind, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
-        key: rKey, civitaiMeta, previewUrl: previewCandidates.length > 0 ? previewCandidates[0] : null,
+        key: rKey, name: view.name, civitaiMeta, previewUrl: previewCandidates.length > 0 ? previewCandidates[0] : null,
       }, pollIntervalMs);
-      if (resp.reason !== "started") {
+      if (!downloadWasAccepted(resp)) {
         detailActionMessage = downloadStartMessage(resp);
         logSummary("Civitai browser", `download NOT started: ${view.file_name} (${resp.reason})`);
       } else {
@@ -2456,9 +2609,10 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
     }
   });
 
-  function onDownloadStateChange() {
-    const job = getActiveDownloadState();
-    if (job && job.status && job.status !== "downloading" && job.status !== "cancelling") {
+  function onDownloadStateChange(job) {
+    // `job` is the one job that just changed (several can overlap);
+    // `undefined` for a removal/general repaint -- nothing to finish then.
+    if (job && job.status && !isActiveDownloadStatus(job.status)) {
       // C/E -- one summary line per TERMINAL transition, never per poll tick.
       logSummary("Civitai browser", `download finished: ${job.filename || job.key} (${job.status})`);
       const finished = results.find((r) => resultKey(resolveVersionView(r)) === job.key);
@@ -2496,10 +2650,202 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
 
   renderGrid();
 
-  // ---- Search | Installed tab switching -----------------------------------
+  // ---- the Downloads tab -------------------------------------------------
+  // A THIRD rail + main pair, built hidden up front like the Installed tab's
+  // (so a tab switch only ever toggles `style.display`). It lists every job
+  // the server's download queue knows -- including ones started from the
+  // picker or another browser tab -- polled from `/download/jobs` ONLY while
+  // this tab is showing (`startDownloadsPolling`/`stopDownloadsPolling`,
+  // below); the Search tab's own per-card progress keeps using each job's
+  // own poll (`civitai_search.mjs`), unaffected.
+  const downloadsRail = el(targetDoc, "div", "wtn-cm-rail");
+  downloadsRail.style.display = "none";
+  body.appendChild(downloadsRail);
+
+  // "Concurrent downloads" -- 1..4, default 1. `1` IS the queue (one at a
+  // time, the rest wait); more than 1 runs that many in parallel. One number
+  // instead of a queue/parallel toggle plus a count, on purpose
+  // (`DOWNLOAD_CONCURRENCY_OPTIONS`). Persisted through the settings store
+  // and POSTed to the server on change AND once now, so the server's value
+  // matches what this control shows from the moment the modal opens.
+  let downloadConcurrency = clampDownloadConcurrency(
+    getSetting(SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY, SETTING_DEFAULTS[SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY]),
+  );
+  const concurrencySel = buildSingleSelectRow(
+    targetDoc,
+    DOWNLOAD_CONCURRENCY_OPTIONS,
+    downloadConcurrency,
+    (v) => {
+      downloadConcurrency = clampDownloadConcurrency(v);
+      setSetting(SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY, downloadConcurrency);
+      setDownloadConcurrency(downloadConcurrency);
+    },
+    (value) => downloadConcurrencyLabel(Number(value)),
+  );
+  const concurrencyWrap = el(targetDoc, "div");
+  concurrencyWrap.appendChild(concurrencySel);
+  const concurrencyHint = el(targetDoc, "div", "wtn-cm-dl-hint");
+  concurrencyHint.textContent = "1 downloads one file at a time and queues the rest. Higher numbers download that many in parallel.";
+  concurrencyWrap.appendChild(concurrencyHint);
+  downloadsRail.appendChild(buildRailSection(targetDoc, "Concurrent downloads", concurrencyWrap));
+
+  const clearBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-dl-clear");
+  clearBtn.type = "button";
+  clearBtn.textContent = "Clear finished";
+  clearBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    await clearFinishedDownloads();
+    await refreshDownloads();
+  });
+  downloadsRail.appendChild(buildRailSection(targetDoc, "Finished", clearBtn));
+
+  const downloadsMain = el(targetDoc, "div", "wtn-cm-main wtn-flex-bound");
+  downloadsMain.style.display = "none";
+  body.appendChild(downloadsMain);
+  const downloadsWrap = el(targetDoc, "div", "wtn-cm-gridwrap");
+  downloadsMain.appendChild(downloadsWrap);
+
+  // `null` until the first `/download/jobs` reply lands (renders "Loading…"
+  // rather than a false "No downloads.").
+  let downloadJobs = null;
+  let downloadsOffline = false;
+
+  function renderDownloads() {
+    downloadsWrap.innerHTML = "";
+    const sections = downloadSections(downloadJobs);
+    const hasFinished = sections.some((s) => s.id === "finished");
+    clearBtn.disabled = !hasFinished;
+    if (downloadJobs === null) {
+      const msg = el(targetDoc, "div", "wtn-cm-empty");
+      msg.textContent = downloadsOffline ? "Couldn't reach the download queue." : "Loading…";
+      downloadsWrap.appendChild(msg);
+      return;
+    }
+    if (downloadsOffline) {
+      const msg = el(targetDoc, "div", "wtn-cm-cardmsg");
+      msg.textContent = "Couldn't reach the download queue — showing the last known list.";
+      downloadsWrap.appendChild(msg);
+    }
+    if (!sections.length) {
+      const msg = el(targetDoc, "div", "wtn-cm-empty");
+      msg.textContent = "No downloads.";
+      downloadsWrap.appendChild(msg);
+      return;
+    }
+    for (const section of sections) {
+      const heading = el(targetDoc, "div", "wtn-cm-inst-heading");
+      heading.textContent = `${section.label} (${section.count})`;
+      downloadsWrap.appendChild(heading);
+      for (const row of section.rows) {
+        downloadsWrap.appendChild(buildDownloadRow(row));
+      }
+    }
+  }
+
+  function buildDownloadRow(row) {
+    const card = el(targetDoc, "div", "wtn-cm-dl-row");
+    const top = el(targetDoc, "div", "wtn-cm-dl-top");
+    const name = el(targetDoc, "span", "wtn-cm-dl-name");
+    name.textContent = row.name;
+    name.title = row.name;
+    top.appendChild(name);
+    if (row.kindLabel) {
+      const chip = el(targetDoc, "span", "wtn-cm-chip-tag");
+      chip.textContent = row.kindLabel;
+      top.appendChild(chip);
+    }
+    const status = el(targetDoc, "span", `wtn-cm-dl-status wtn-cm-dl-status-${row.status}`);
+    status.textContent = row.statusLabel;
+    top.appendChild(status);
+    if (row.cancellable) {
+      const cancelBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-action-cancel");
+      cancelBtn.type = "button";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        cancelBtn.disabled = true;
+        await cancelDownload(row.jobId);
+        await refreshDownloads();
+      });
+      top.appendChild(cancelBtn);
+    }
+    card.appendChild(top);
+    if (row.pct !== null || row.progressText) {
+      const progress = el(targetDoc, "div", "wtn-cm-dl-progress");
+      if (row.pct !== null) {
+        const bar = el(targetDoc, "div", "wtn-cm-bar");
+        const fill = el(targetDoc, "i");
+        fill.style.width = `${row.pct}%`;
+        bar.appendChild(fill);
+        progress.appendChild(bar);
+      }
+      const text = el(targetDoc, "span");
+      text.textContent = row.pct !== null ? `${row.progressText} (${row.pct}%)` : row.progressText;
+      progress.appendChild(text);
+      card.appendChild(progress);
+    }
+    if (row.message) {
+      const msg = el(targetDoc, "div", "wtn-cm-dl-msg");
+      msg.textContent = row.message;
+      card.appendChild(msg);
+    }
+    return card;
+  }
+
+  // Polling is owned by ONE generation counter: `stopDownloadsPolling` bumps
+  // it and clears the pending timer, and a fetch that was already in flight
+  // checks its own generation on landing -- so neither a tab switch nor
+  // `close()` can leave a timer (or a stray late repaint) behind, and a quick
+  // stop-then-start can never run two chains at once.
+  let downloadsPollGen = 0;
+  let downloadsPollTimer = null;
+  let downloadsPolling = false;
+
+  async function refreshDownloads() {
+    const resp = await listDownloadJobs();
+    if (closed || activeTab !== "downloads") {
+      return;
+    }
+    downloadsOffline = resp.reason !== "ok";
+    if (!downloadsOffline) {
+      downloadJobs = resp.jobs;
+    }
+    renderDownloads();
+  }
+
+  function startDownloadsPolling() {
+    if (downloadsPolling) {
+      return;
+    }
+    downloadsPolling = true;
+    const gen = (downloadsPollGen += 1);
+    const tick = async () => {
+      await refreshDownloads();
+      if (gen !== downloadsPollGen || !downloadsPolling) {
+        return;
+      }
+      downloadsPollTimer = setTimeout(tick, pollIntervalMs);
+    };
+    tick();
+  }
+
+  function stopDownloadsPolling() {
+    downloadsPolling = false;
+    downloadsPollGen += 1;
+    if (downloadsPollTimer !== null) {
+      clearTimeout(downloadsPollTimer);
+      downloadsPollTimer = null;
+    }
+  }
+
+  // Tell the server the persisted concurrency once on open (it may have been
+  // restarted, or hold a different value from a previous session).
+  setDownloadConcurrency(downloadConcurrency);
+
+  // ---- Search | Installed | Downloads tab switching -----------------------
   // `activeTab` is the single source of truth `setActiveTab` reads/writes;
-  // switching only ever toggles `style.display` on the four rail/main
-  // elements built above -- Search's own state (the query, `results`,
+  // switching only ever toggles `style.display` on the rail/main elements
+  // built above -- Search's own state (the query, `results`,
   // `currentFilters`, the download subscription above) is never rebuilt or
   // even read here, which is what makes "switching tabs preserves the
   // search query/results/an in-flight download" (task brief) true for free.
@@ -2508,13 +2854,19 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
     if (activeTab === tab) {
       return;
     }
+    if (activeTab === "downloads") {
+      stopDownloadsPolling();
+    }
     activeTab = tab;
     searchTabBtn.classList.toggle("wtn-cm-tab-active", tab === "search");
     installedTabBtn.classList.toggle("wtn-cm-tab-active", tab === "installed");
+    downloadsTabBtn.classList.toggle("wtn-cm-tab-active", tab === "downloads");
     rail.style.display = tab === "search" ? "" : "none";
     main.style.display = tab === "search" ? "" : "none";
     installedRail.style.display = tab === "installed" ? "" : "none";
     installedMain.style.display = tab === "installed" ? "" : "none";
+    downloadsRail.style.display = tab === "downloads" ? "" : "none";
+    downloadsMain.style.display = tab === "downloads" ? "" : "none";
     if (tab === "installed") {
       // Repaint with whatever's already known FIRST (instant, possibly
       // "Loading…" for a kind never fetched this modal-open) -- then kick
@@ -2527,6 +2879,10 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
         fetchInstalledKind(kind);
       }
     }
+    if (tab === "downloads") {
+      renderDownloads();
+      startDownloadsPolling();
+    }
   }
   searchTabBtn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -2535,6 +2891,10 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   installedTabBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     setActiveTab("installed");
+  });
+  downloadsTabBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setActiveTab("downloads");
   });
 
   // ---- lifecycle: Escape, scrim click, focus restore ---------------------
@@ -2564,6 +2924,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       return;
     }
     closed = true;
+    stopDownloadsPolling();
     unsubscribe();
     if (typeof gridWrap.removeEventListener === "function") {
       gridWrap.removeEventListener("scroll", maybeLoadMore);

@@ -193,6 +193,14 @@ export const SETTING_IDS = {
   // box allows it.
   CIVITAI_DETAIL_MODAL_FONT_SIZE: "AnimaFlow.Controls.CivitaiDetailModalFontSize",
   CIVITAI_DETAIL_PANEL_FONT_SIZE: "AnimaFlow.Controls.CivitaiDetailPanelFontSize",
+  // How many Civitai downloads run AT ONCE (1-4, default 1). `1` IS the
+  // queue -- one number rather than a queue/parallel toggle plus a count --
+  // so a second download simply waits its turn. Edited from the Downloads
+  // tab's own rail (`civitai_modal.mjs`), which POSTs it to the server on
+  // change and on modal open; like the two `CIVITAI_MODAL_*` ids it has NO
+  // Settings-dialog row (that rail is its only editor), but is still a real,
+  // persisted id.
+  CIVITAI_DOWNLOAD_CONCURRENCY: "AnimaFlow.Controls.CivitaiDownloadConcurrency",
 };
 
 // ---------------------------------------------------------------------------
@@ -333,6 +341,8 @@ export const SETTING_DEFAULTS = {
   // picker's own ~396px panel. Flagged for the owner to retune once seen
   // live (this task's own build report).
   [SETTING_IDS.CIVITAI_DETAIL_PANEL_FONT_SIZE]: 12,
+  // 1 = the queue (SETTING_IDS comment).
+  [SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY]: 1,
 };
 
 // ---------------------------------------------------------------------------
@@ -343,7 +353,7 @@ export const SETTING_DEFAULTS = {
 //
 // **The dialog is for things a user should change. Persisted-but-internal
 // state keeps its id and stays out of this list.** (Owner screenshots,
-// 2026-07-31, A3/A4.) Three ids are deliberately ABSENT from the array below
+// 2026-07-31, A3/A4.) Four ids are deliberately ABSENT from the array below
 // even though every one of them is a real, live `SETTING_IDS`/
 // `SETTING_DEFAULTS` entry that `getSetting`/`setSetting` reads and writes
 // exactly like any other: `CIVITAI_SEARCH_NSFW` (superseded, its own tooltip
@@ -351,7 +361,8 @@ export const SETTING_DEFAULTS = {
 // usefully is worse than none) and `CIVITAI_MODAL_BASE_MODELS`/
 // `CIVITAI_MODAL_MODEL_TYPES` (the toolbar browser's own rail chip state, a
 // `[]`-shaped JSON string with no sane hand-edited form — the rail itself,
-// `civitai_modal.mjs`, is their only real editor). Omitting an id from THIS
+// `civitai_modal.mjs`, is their only real editor) and, since the Downloads
+// tab, `CIVITAI_DOWNLOAD_CONCURRENCY` (edited from that tab's own rail). Omitting an id from THIS
 // array does not stop it working: the installed `comfyui-frontend-package`
 // bundle's own setting store keys its persisted VALUES by id directly
 // (`e.value[id]`, decompiled from `assets/dialogService-*.js`'s `get`/`set`),

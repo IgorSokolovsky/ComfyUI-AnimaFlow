@@ -29,6 +29,12 @@ import {
   startDownload,
   deleteModel,
   savePreview,
+  listDownloadJobs,
+  clearFinishedDownloads,
+  setDownloadConcurrency,
+  clampDownloadConcurrency,
+  DOWNLOAD_CONCURRENCY_MIN,
+  DOWNLOAD_CONCURRENCY_MAX,
 } from "./civitai_api.mjs";
 
 let failures = 0;
@@ -907,6 +913,75 @@ await asyncTest("savePreview: a transport failure degrades to reason 'offline', 
     const resp = await savePreview("loras", "a.safetensors", "https://x/y.jpg");
     assert.equal(resp.reason, "offline");
     assert.equal(resp.saved, false);
+  } finally {
+    restoreFetch();
+  }
+});
+
+
+test("clampDownloadConcurrency: whole numbers in 1..4; garbage falls back to 1 (the queue)", () => {
+  assert.equal(DOWNLOAD_CONCURRENCY_MIN, 1);
+  assert.equal(DOWNLOAD_CONCURRENCY_MAX, 4);
+  assert.equal(clampDownloadConcurrency(3), 3);
+  assert.equal(clampDownloadConcurrency("2"), 2);
+  assert.equal(clampDownloadConcurrency(2.6), 3);
+  assert.equal(clampDownloadConcurrency(0), 1);
+  assert.equal(clampDownloadConcurrency(-5), 1);
+  assert.equal(clampDownloadConcurrency(99), 4);
+  for (const g of [null, undefined, "x", NaN, {}, Infinity]) {
+    assert.equal(clampDownloadConcurrency(g), 1, String(g));
+  }
+});
+
+await asyncTest("listDownloadJobs: returns the jobs array; a garbage or failed reply degrades to offline + []", async () => {
+  try {
+    stubFetch(async () => ({ json: async () => ({ jobs: [{ job_id: "a" }] }) }));
+    assert.deepEqual(await listDownloadJobs(), { reason: "ok", jobs: [{ job_id: "a" }] });
+    stubFetch(async () => ({ json: async () => ({ jobs: "nope" }) }));
+    assert.deepEqual(await listDownloadJobs(), { reason: "offline", jobs: [] });
+    stubFetch(async () => ({ json: async () => null }));
+    assert.deepEqual(await listDownloadJobs(), { reason: "offline", jobs: [] });
+    stubFetch(async () => { throw new Error("down"); });
+    assert.deepEqual(await listDownloadJobs(), { reason: "offline", jobs: [] });
+  } finally {
+    restoreFetch();
+  }
+});
+
+await asyncTest("setDownloadConcurrency / clearFinishedDownloads: POST the right route+body, never throw", async () => {
+  const seen = [];
+  try {
+    stubFetch(async (url, opts) => {
+      seen.push([String(url), opts && opts.method, opts && opts.body]);
+      return { json: async () => (String(url).includes("concurrency") ? { max_concurrent: 2 } : { cleared: 3 }) };
+    });
+    assert.deepEqual(await setDownloadConcurrency(9), { max_concurrent: 2 });
+    assert.deepEqual(JSON.parse(seen[0][2]), { n: 4 }, "clamped client-side before sending");
+    assert.equal(seen[0][0], "/wtn/model_browser/download/concurrency");
+    assert.equal(seen[0][1], "POST");
+    assert.deepEqual(await clearFinishedDownloads(), { cleared: 3 });
+    assert.equal(seen[1][0], "/wtn/model_browser/download/clear");
+    stubFetch(async () => { throw new Error("down"); });
+    assert.deepEqual(await setDownloadConcurrency(3), { max_concurrent: 3 });
+    assert.deepEqual(await clearFinishedDownloads(), { cleared: 0 });
+  } finally {
+    restoreFetch();
+  }
+});
+
+await asyncTest("startDownload: sends `name` only when given", async () => {
+  const bodies = [];
+  try {
+    stubFetch(async (url, opts) => {
+      bodies.push(JSON.parse(opts.body));
+      return { json: async () => ({ reason: "queued", message: "", job_id: "q" }) };
+    });
+    const base = { kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x" };
+    const r = await startDownload({ ...base, name: "Pretty" });
+    assert.equal(r.reason, "queued");
+    assert.equal(bodies[0].name, "Pretty");
+    await startDownload(base);
+    assert.ok(!("name" in bodies[1]));
   } finally {
     restoreFetch();
   }

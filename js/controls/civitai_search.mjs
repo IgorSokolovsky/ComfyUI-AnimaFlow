@@ -68,27 +68,31 @@
  * (imports nothing of ours), so reaching into it directly here does not
  * violate the layering guard, which only ever forbids a `lora_*` import.
  *
- * ## The download job is a MODULE-LEVEL singleton, not panel-local state
+ * ## Download jobs are MODULE-LEVEL state, not panel-local state
  *
- * The backend serialises downloads process-wide (`_DOWNLOAD_MANAGER`, one
- * instance for the whole ComfyUI process, §9's own "one download at a
- * time") — a SECOND download can't run even from a different panel/tab, so
- * this file mirrors that with its own single `_activeDownload` + polling
- * loop kept OUTSIDE `openCivitaiSearch`'s own closure. Two things this buys:
+ * The backend runs downloads through one process-wide manager
+ * (`_DOWNLOAD_MANAGER`) that QUEUES: a second download is accepted
+ * (`reason: "queued"`) and waits for a free slot, and how many run at once
+ * is a user setting (1 = the queue, up to 4 in parallel). So this file
+ * tracks a MAP of in-flight jobs keyed by `jobId` (`_jobs`), each with its
+ * own poll loop, kept OUTSIDE `openCivitaiSearch`'s own closure. Two things
+ * this buys:
  *
- *   1. Closing the panel mid-download does not orphan the poll — the loop
- *      keeps running (so `invalidateList` still fires the moment the
- *      transfer finishes, even with no panel open to watch it), and a LATER
+ *   1. Closing the panel mid-download does not orphan the polls -- they keep
+ *      running (so `invalidateList` still fires the moment a transfer
+ *      finishes, even with no panel open to watch it), and a LATER
  *      `openCivitaiSearch` call (this node, or a sibling one) subscribes to
  *      whatever is already in flight via `subscribeDownloadState` rather
  *      than losing track of it.
- *   2. A second "Download" click anywhere is answered LOCALLY (no network
- *      round trip) the instant a job is already known to be running,
- *      alongside the server's own `busy` reason for the case this client
- *      genuinely doesn't know about one yet (a job started from a different
- *      browser tab) — the task brief's "surface `busy` rather than queueing
- *      your own" is honoured either way: never silently queued, always
- *      reported.
+ *   2. A card shows ITS OWN download's progress: it looks its job up by the
+ *      result key (`getDownloadStateForKey`), never "the" active job -- with
+ *      overlapping downloads there is no single one. A job the server has
+ *      accepted but not started is `status: "queued"` and shows as such.
+ *
+ *   (This replaces the old single-job design, whose second click was refused
+ *   with `busy` -- "surface busy rather than queueing" -- back when the
+ *   server could only run one download. That refusal is gone on both sides;
+ *   a click while something is running now queues.)
  *
  * ## Untrusted text (task brief) — textContent, never innerHTML
  *
@@ -557,6 +561,32 @@ export function formatCompactCount(value) {
   return String(Math.round(n));
 }
 
+/** True iff a `download/start` response means the server TOOK the job --
+ * `"started"` (a slot was free) or `"queued"` (it waits for one). Everything
+ * else is a refusal the caller should show `downloadStartMessage` for. */
+export function downloadWasAccepted(response) {
+  return !!response && (response.reason === "started" || response.reason === "queued");
+}
+
+/** True for a job status that is still in flight (`queued`, `downloading`,
+ * or the `cancelling` interim) -- i.e. NOT yet terminal. The one definition
+ * every "is this finished?" decision shares, so a `queued` job is never
+ * mistaken for a finished one. */
+export function isActiveDownloadStatus(status) {
+  return status === "queued" || status === "downloading" || status === "cancelling";
+}
+
+/** What a card/banner shows beside its bar for `job`: `"queued"` while it
+ * waits for a slot, else the whole-number percentage, else `"…"` for an
+ * unknown total. Never throws on a garbage job. */
+export function downloadProgressLabel(job) {
+  if (job && job.status === "queued") {
+    return "queued";
+  }
+  const pct = downloadPercent(job && job.bytes, job && job.total);
+  return pct == null ? "…" : `${pct}%`;
+}
+
 /** Download progress as a whole-number 0-100 percentage, or `null` when
  * `total` isn't a usable positive number (an unknown content-length --
  * render an indeterminate state, never a fabricated percentage). Never
@@ -878,7 +908,9 @@ export function downloadStartMessage(response) {
     already_installed: "This file is already on disk.",
     invalid_destination: "That destination folder isn't allowed.",
     invalid_url: "Refusing an untrusted download URL.",
-    busy: "Another download is already running — wait for it to finish.",
+    queued: "Queued — it will start when a download slot frees up.",
+    queue_full: "The download queue is full — wait for a download to finish.",
+    already_queued: "This file is already downloading or queued.",
     invalid_kind: "This node can't download that kind of model.",
     key_required: "Civitai requires an API key for this file — add one in Settings → AnimaFlow → Controls.",
   };
@@ -889,6 +921,11 @@ export function downloadStartMessage(response) {
  * `downloadProgress` can resolve to other than the in-flight `"downloading"`/
  * `"cancelling"`). */
 export function downloadTerminalMessage(status, response) {
+  if (status === "error") {
+    // The server's own reason is the useful part; the generic line is only
+    // the fallback for an error that arrived with none.
+    return (response && response.message) || "Download failed.";
+  }
   const map = {
     ok: "Downloaded.",
     cancelled: "Cancelled.",
@@ -979,12 +1016,14 @@ export function computeSearchPanelMaxHeight({ anchorBottom, viewportHeight, chro
 }
 
 // ---------------------------------------------------------------------------
-// The download job -- a MODULE-LEVEL singleton (this file's own top doc
-// comment). Every `openCivitaiSearch` call SUBSCRIBES to this rather than
-// keeping its own copy, so a job survives the panel that started it closing.
+// The download jobs -- MODULE-LEVEL state (this file's own top doc comment).
+// Every `openCivitaiSearch` call SUBSCRIBES to this rather than keeping its
+// own copy, so a job survives the panel that started it closing.
 // ---------------------------------------------------------------------------
 
-let _activeDownload = null; // { kind, jobId, key, filename, status, bytes, total, message } | null
+// jobId -> { kind, jobId, key, filename, name, status, bytes, total, message }.
+// A Map (insertion order = start order), because downloads overlap.
+const _jobs = new Map();
 const _subscribers = new Set();
 
 /** BUG F (owner, 2026-07-30) -- every `resultKey` this session has actually
@@ -995,7 +1034,7 @@ const _subscribers = new Set();
  * learned here, `resultCardState`'s `sessionGatedKeys` argument makes every
  * later render of that same key gated, even a brand-new search that repeats
  * the same wrong `gated: false`. Session-only (this module, cleared on a
- * page reload same as `_activeDownload`) -- there is no server-side place to
+ * page reload same as `_jobs`) -- there is no server-side place to
  * remember this yet, and re-learning it on the next click is an acceptable
  * cost for something this rare. */
 let _sessionGatedKeys = new Set();
@@ -1105,17 +1144,21 @@ export function reconcileGatedKeysOnApiKeySignature(signature, sessionGatedKeys)
   _lastApiKeySignature = signature;
 }
 
-function _notify() {
+/** Tells every subscriber a job changed. `job` is a COPY of the job that
+ * changed (so a terminal transition can be attributed to the right job when
+ * several overlap), or `undefined` for a removal / a general repaint. */
+function _notify(job) {
   for (const fn of _subscribers) {
-    fn();
+    fn(job);
   }
 }
 
-/** Subscribe to every change of the active download job (started, progress,
- * finished/cancelled/failed) -- returns an unsubscribe function. Call the
- * returned function when the panel closes; the download itself is NOT
- * cancelled by unsubscribing (this file's own top doc comment: it keeps
- * running server-side, and this module keeps polling it, regardless of
+/** Subscribe to every change of any download job (queued, started, progress,
+ * finished/cancelled/failed) -- `fn(job)` receives a copy of the job that
+ * changed (`undefined` when a job was dropped). Returns an unsubscribe
+ * function. Call it when the panel closes; the downloads themselves are NOT
+ * cancelled by unsubscribing (this file's own top doc comment: they keep
+ * running server-side, and this module keeps polling them, regardless of
  * whether any panel is open to watch). */
 export function subscribeDownloadState(fn) {
   if (typeof fn !== "function") {
@@ -1125,21 +1168,50 @@ export function subscribeDownloadState(fn) {
   return () => _subscribers.delete(fn);
 }
 
-/** A shallow copy of the currently-active job, or `null` -- read-only,
- * never triggers a fetch of its own (same "read the cache, never fetch"
- * discipline as `civitai_api.mjs`'s `cachedInfo`). */
-export function getActiveDownloadState() {
-  return _activeDownload ? { ..._activeDownload } : null;
+/** A shallow copy of the job a result `key` (a `resultKey(...)` value) is
+ * downloading as, or `null` -- THIS is what a card reads, so it shows its own
+ * download's progress and never another job's. Read-only, never fetches
+ * (same "read the cache, never fetch" discipline as `civitai_api.mjs`'s
+ * `cachedInfo`). */
+export function getDownloadStateForKey(key) {
+  if (!key) {
+    return null;
+  }
+  for (const job of _jobs.values()) {
+    if (job.key === key) {
+      return { ...job };
+    }
+  }
+  return null;
 }
 
-/** Test-only: force-clears the module-level singletons (the active download
- * job, BUG F's `_sessionGatedKeys`, AND the API-key signature the "un-gate
+/** Every tracked job, in start order, as copies -- what the "downloading
+ * elsewhere" banner iterates. */
+export function getActiveDownloadStates() {
+  return [..._jobs.values()].map((j) => ({ ...j }));
+}
+
+/** The most recently started tracked job, or `null` -- kept for callers that
+ * only care whether ANYTHING is in flight. A card must NOT use this (with
+ * overlapping downloads "the" job is ambiguous): use `getDownloadStateForKey`. */
+export function getActiveDownloadState() {
+  let last = null;
+  for (const job of _jobs.values()) {
+    last = job;
+  }
+  return last ? { ...last } : null;
+}
+
+/** Test-only: force-clears the module-level state (the tracked jobs,
+ * BUG F's `_sessionGatedKeys`, AND the API-key signature the "un-gate
  * on key change" fix above tracks -- all the same kind of session-lifetime
  * state, cleared together) so a suite can start every test from a clean
  * slate -- never called by any real (non-test) code path (mirrors
- * `js/shared/settings.mjs`'s own `_resetRegistrationForTests` convention). */
+ * `js/shared/settings.mjs`'s own `_resetRegistrationForTests` convention).
+ * Clearing `_jobs` also stops every poll loop (each exits when its job is
+ * no longer in the map). */
 export function _resetDownloadStateForTests() {
-  _activeDownload = null;
+  _jobs.clear();
   _subscribers.clear();
   _sessionGatedKeys.clear();
   _lastApiKeySignature = null;
@@ -1153,78 +1225,90 @@ function _sleep(ms) {
 
 async function _pollLoop(jobId, pollIntervalMs) {
   for (;;) {
-    if (!_activeDownload || _activeDownload.jobId !== jobId) {
-      return; // superseded/cleared while we were awaiting -- stop silently
+    if (!_jobs.has(jobId)) {
+      return; // dropped/cleared while we were awaiting -- stop silently
     }
     const resp = await downloadProgress(jobId);
-    if (!_activeDownload || _activeDownload.jobId !== jobId) {
+    const job = _jobs.get(jobId);
+    if (!job) {
       return;
     }
     if (resp.reason === "unknown_job") {
-      _activeDownload = null;
+      _jobs.delete(jobId);
       _notify();
       return;
     }
-    _activeDownload = { ..._activeDownload, status: resp.status, bytes: resp.bytes, total: resp.total, message: resp.message };
-    _notify();
-    if (resp.status === "downloading" || resp.status === "cancelling") {
+    const next = { ...job, status: resp.status, bytes: resp.bytes, total: resp.total, message: resp.message };
+    _jobs.set(jobId, next);
+    _notify({ ...next });
+    if (isActiveDownloadStatus(resp.status)) {
       await _sleep(pollIntervalMs);
       continue;
     }
-    // Terminal. `"ok"` is the ONLY status that means the file is genuinely
-    // on disk now (the atomic-rename guarantee, `download.py`'s own top doc
-    // comment) -- invalidate the client list cache so the picker's
-    // `installed`/missing-file marks refresh on its NEXT open, with no page
-    // reload (task brief, deliverable 4).
+    // Terminal -- ANY status that isn't queued/downloading/cancelling,
+    // including one this client has never heard of (an unknown status ends
+    // the job rather than polling a ghost forever). `"ok"` is the ONLY
+    // status that means the file is genuinely on disk now (the atomic-rename
+    // guarantee, `download.py`'s own top doc comment) -- invalidate the
+    // client list cache so the picker's `installed`/missing-file marks
+    // refresh on its NEXT open, with no page reload.
     if (resp.status === "ok") {
-      invalidateList(_activeDownload.kind);
+      invalidateList(next.kind);
     }
-    _activeDownload = null;
+    _jobs.delete(jobId);
     _notify();
     return;
   }
 }
 
 /**
- * Starts a download job, or returns immediately with a `busy`-shaped
- * response if one is ALREADY known to be running (this file's own top doc
- * comment, point 2 -- a local short-circuit, never a silent queue: the
- * caller gets the SAME `{reason: "busy", message}` shape either way, whether
- * this function or the server itself is the one that said so). On
- * `reason === "started"`, kicks off the background poll loop (fire-and-
- * forget) and notifies subscribers immediately so a caller's very next
- * render already shows the "downloading" state. `pollIntervalMs` is test-
- * only (default 800ms in real use) -- exists so a test can drive the poll
- * loop with a short, deterministic interval instead of waiting on a real
- * 800ms timer.
+ * Starts a download job. The server QUEUES rather than refusing a second
+ * download: `reason === "started"` means it is running, `"queued"` means it
+ * is waiting for a slot (`downloadWasAccepted` is true for both), and
+ * `"queue_full"` (or any other refusal) means nothing was tracked. Both
+ * accepted outcomes kick off a background poll loop for THAT job
+ * (fire-and-forget) and notify subscribers immediately so a caller's very
+ * next render already shows the state. A key already tracked locally
+ * (the same file downloading/queued) is answered LOCALLY with `already_queued`
+ * -- no second network call, no second job for one card to choose between.
+ * `pollIntervalMs` is test-only (default 800ms in real use) -- exists so a
+ * test can drive the poll loops with a short, deterministic interval.
  *
  * `civitaiMeta`/`previewUrl` (task brief, "wire the download sidecar -- it
  * has never been connected") -- passed straight through to `startDownload`,
  * which is the one that actually puts them on the wire; see that function's
- * own doc comment.
+ * own doc comment. `name` is the result's display name, which the server
+ * echoes back as the job's `meta` for the Downloads tab.
  */
-export async function startDownloadJob({ kind, subfolder = "", filename, downloadUrl, sizeKb, key, civitaiMeta, previewUrl }, pollIntervalMs = 800) {
-  if (_activeDownload) {
-    return { reason: "busy", message: "Another download is already running — wait for it to finish.", job_id: null };
+export async function startDownloadJob({ kind, subfolder = "", filename, downloadUrl, sizeKb, key, civitaiMeta, previewUrl, name }, pollIntervalMs = 800) {
+  if (key && getDownloadStateForKey(key)) {
+    return { reason: "already_queued", message: "This file is already downloading or queued.", job_id: null };
   }
-  const resp = await startDownload({ kind, subfolder, filename, downloadUrl, sizeKb, civitaiMeta, previewUrl });
-  if (resp.reason === "started") {
-    _activeDownload = { kind, jobId: resp.job_id, key, filename, status: "downloading", bytes: 0, total: null, message: "" };
-    _notify();
+  const resp = await startDownload({ kind, subfolder, filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name });
+  if (downloadWasAccepted(resp) && resp.job_id) {
+    const job = {
+      kind, jobId: resp.job_id, key, filename, name: name || "",
+      status: resp.reason === "queued" ? "queued" : "downloading", bytes: 0, total: null, message: "",
+    };
+    _jobs.set(resp.job_id, job);
+    _notify({ ...job });
     _pollLoop(resp.job_id, pollIntervalMs);
   }
   return resp;
 }
 
-/** Cancels the active job, if any -- a no-op (never throws, never fetches)
- * when nothing is running. The job doesn't disappear from `getActiveDownloadState`
- * immediately; the running poll loop is what observes the server-reported
- * `"cancelled"` status and clears it (§9: cancellation is cooperative). */
-export async function cancelActiveDownloadJob() {
-  if (!_activeDownload) {
+/** Cancels one job -- `jobId`, or (no argument) the most recently started
+ * tracked one. A no-op (never throws, never fetches) when there is nothing
+ * to cancel. Works for a `queued` job as well as a running one. The job
+ * doesn't disappear immediately; its poll loop is what observes the
+ * server-reported `"cancelled"` status and clears it (§9: cancellation is
+ * cooperative). */
+export async function cancelActiveDownloadJob(jobId) {
+  const id = jobId || (getActiveDownloadState() || {}).jobId;
+  if (!id) {
     return;
   }
-  await cancelDownload(_activeDownload.jobId);
+  await cancelDownload(id);
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,11 +1645,11 @@ export function openCivitaiSearch({
 
   function renderActive() {
     activeHost.innerHTML = "";
-    const job = getActiveDownloadState();
-    // Only show the PERSISTENT banner when the active job's own card is NOT
-    // already visible in the current results list -- otherwise the card
-    // itself (§7c-iii's "downloading" state, below) already shows the exact
-    // same progress, and duplicating it here would just be noise. Tests the
+    // One banner row per tracked job -- downloads overlap now, so there can
+    // be several. A job gets a row only when its own card is NOT already
+    // visible in the current results list -- otherwise the card itself
+    // (§7c-iii's "downloading" state, below) already shows the exact same
+    // progress, and duplicating it here would just be noise. Tests the
     // RESOLVED, currently-displayed view of each result -- i.e. whichever
     // version its own dropdown has selected right now -- never "any version
     // of this result matches," which used to suppress the banner even when
@@ -1573,31 +1657,34 @@ export function openCivitaiSearch({
     // 2026-07-31): switch a card's dropdown away from the version that's
     // downloading and neither the card nor this banner showed it, with no way
     // to cancel until the dropdown was switched back.
-    if (!job || results.some((r) => resultKey(resolveVersionView(r, selectedVersions.get(r.model_id))) === job.key)) {
-      return;
+    const shownKeys = new Set(results.map((r) => resultKey(resolveVersionView(r, selectedVersions.get(r.model_id)))));
+    for (const job of getActiveDownloadStates()) {
+      if (shownKeys.has(job.key)) {
+        continue;
+      }
+      const row = el(doc, "div", "wtn-cs-active");
+      const label = el(doc, "span");
+      label.textContent = `${job.status === "queued" ? "Queued" : "Downloading"} ${job.filename || "…"}`;
+      row.appendChild(label);
+      const pct = downloadPercent(job.bytes, job.total);
+      const bar = el(doc, "div", "wtn-cs-bar");
+      const fill = el(doc, "i");
+      fill.style.width = `${pct == null ? 0 : pct}%`;
+      bar.appendChild(fill);
+      row.appendChild(bar);
+      const pctLabel = el(doc, "span");
+      pctLabel.textContent = downloadProgressLabel(job);
+      row.appendChild(pctLabel);
+      const cancelBtn = el(doc, "button", "wtn-cs-action wtn-cs-action-cancel");
+      cancelBtn.type = "button";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        cancelActiveDownloadJob(job.jobId);
+      });
+      row.appendChild(cancelBtn);
+      activeHost.appendChild(row);
     }
-    const row = el(doc, "div", "wtn-cs-active");
-    const label = el(doc, "span");
-    label.textContent = `Downloading ${job.filename || "…"}`;
-    row.appendChild(label);
-    const pct = downloadPercent(job.bytes, job.total);
-    const bar = el(doc, "div", "wtn-cs-bar");
-    const fill = el(doc, "i");
-    fill.style.width = `${pct == null ? 0 : pct}%`;
-    bar.appendChild(fill);
-    row.appendChild(bar);
-    const pctLabel = el(doc, "span");
-    pctLabel.textContent = pct == null ? "…" : `${pct}%`;
-    row.appendChild(pctLabel);
-    const cancelBtn = el(doc, "button", "wtn-cs-action wtn-cs-action-cancel");
-    cancelBtn.type = "button";
-    cancelBtn.textContent = "Cancel";
-    cancelBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      cancelActiveDownloadJob();
-    });
-    row.appendChild(cancelBtn);
-    activeHost.appendChild(row);
   }
 
   function buildCard(result) {
@@ -1613,7 +1700,7 @@ export function openCivitaiSearch({
 
     const card = el(doc, "div", "wtn-cs-card");
     const rKey = resultKey(view);
-    const job = getActiveDownloadState();
+    const job = getDownloadStateForKey(rKey); // THIS card's own job, never "the" active one
     const state = resultCardState(view, job, _sessionGatedKeys);
 
     // §7c-iv: the thumbnail box's own state is a SEPARATE decision from the
@@ -1737,7 +1824,7 @@ export function openCivitaiSearch({
         // Switching versions never disturbs a DIFFERENT card's in-flight
         // download -- this only ever touches this one model's own entry in
         // the selection map, and re-renders; the module-level
-        // `_activeDownload` singleton (if any) is untouched.
+        // download-job state (if any) is untouched.
         selectedVersions.set(result.model_id, chosenId);
         renderList();
       });
@@ -1792,17 +1879,16 @@ export function openCivitaiSearch({
       // (task brief: "make sure that pair still reads sensibly stacked under
       // a version select") -- `.wtn-cs-actioncol-row` (CSS, above) keeps them
       // side-by-side rather than each wrapping onto its own line.
-      const pct = downloadPercent(job.bytes, job.total);
       const row = el(doc, "div", "wtn-cs-actioncol-row");
       const pctLabel = el(doc, "span", "wtn-cs-sub");
-      pctLabel.textContent = pct == null ? "…" : `${pct}%`;
+      pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
       const cancelBtn = el(doc, "button", "wtn-cs-action wtn-cs-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
       cancelBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        cancelActiveDownloadJob();
+        cancelActiveDownloadJob(job.jobId);
       });
       row.appendChild(cancelBtn);
       actionCol.appendChild(row);
@@ -1822,13 +1908,10 @@ export function openCivitaiSearch({
         // than let a click fire `/download/start` with `filename: null`.
         btn.disabled = true;
         btn.title = "No downloadable file for this version.";
-      } else if (job) {
-        // A DIFFERENT job is already running in this panel/process -- never
-        // silently queue a second one (task brief); disable rather than let
-        // the click round-trip to a guaranteed `busy`.
-        btn.disabled = true;
-        btn.title = "Another download is already running.";
       }
+      // (Another download running does NOT disable this: the server queues a
+      // second one -- the old "disable rather than round-trip to `busy`"
+      // guard is gone along with `busy`.)
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
         if (missingFile) {
@@ -1857,10 +1940,10 @@ export function openCivitaiSearch({
           triggers: view.triggers,
         };
         const resp = await startDownloadJob({
-          kind, subfolder, filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb, key: rKey,
+          kind, subfolder, filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb, key: rKey, name: view.name,
           civitaiMeta, previewUrl,
         }, pollIntervalMs);
-        if (resp.reason !== "started") {
+        if (!downloadWasAccepted(resp)) {
           cardMessages.set(rKey, downloadStartMessage(resp));
           logSummary("LoRA search", `download NOT started: ${view.file_name} (${resp.reason})`);
         } else {
@@ -2121,9 +2204,10 @@ export function openCivitaiSearch({
    * since switched the dropdown away from, and that version's own flag still
    * needs mutating on completion.
    */
-  function onDownloadStateChange() {
-    const job = getActiveDownloadState();
-    if (job && job.status && job.status !== "downloading" && job.status !== "cancelling") {
+  function onDownloadStateChange(job) {
+    // `job` is the one job that just changed (several can overlap);
+    // `undefined` for a removal/general repaint -- nothing to finish then.
+    if (job && job.status && !isActiveDownloadStatus(job.status)) {
       // C/E -- one summary line per TERMINAL transition, never per poll tick
       // (this branch already only ever runs on a terminal status, above).
       logSummary("LoRA search", `download finished: ${job.filename || job.key} (${job.status})`);
@@ -2400,7 +2484,7 @@ export function openModelDetailPanel({
    */
   function buildAction(d, view) {
     const rKey = resultKey(view);
-    const job = getActiveDownloadState();
+    const job = getDownloadStateForKey(rKey);
     const state = resultCardState(view, job, sessionGatedKeys());
     const wrap = el(d, "div", "wtn-dv-detailaction");
 
@@ -2411,17 +2495,16 @@ export function openModelDetailPanel({
       return wrap;
     }
     if (state === "downloading") {
-      const pct = downloadPercent(job.bytes, job.total);
       const row = el(d, "div", "wtn-cs-actioncol-row");
       const pctLabel = el(d, "span", "wtn-cs-sub");
-      pctLabel.textContent = pct == null ? "…" : `${pct}%`;
+      pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
       const cancelBtn = el(d, "button", "wtn-cs-action wtn-cs-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";
       cancelBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        cancelActiveDownloadJob();
+        cancelActiveDownloadJob(job.jobId);
       });
       row.appendChild(cancelBtn);
       wrap.appendChild(row);
@@ -2449,9 +2532,6 @@ export function openModelDetailPanel({
     if (missingFile) {
       btn.disabled = true;
       btn.title = "No downloadable file for this version.";
-    } else if (job) {
-      btn.disabled = true;
-      btn.title = "Another download is already running.";
     }
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -2467,9 +2547,9 @@ export function openModelDetailPanel({
       const previewCandidates = pickThumbCandidates(view.images, currentLevel());
       const resp = await startDownloadJob({
         kind, subfolder, filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
-        key: rKey, civitaiMeta, previewUrl: previewCandidates.length > 0 ? previewCandidates[0] : null,
+        key: rKey, name: view.name, civitaiMeta, previewUrl: previewCandidates.length > 0 ? previewCandidates[0] : null,
       }, pollIntervalMs);
-      if (resp.reason !== "started") {
+      if (!downloadWasAccepted(resp)) {
         actionMessage = downloadStartMessage(resp);
         logSummary("LoRA search", `download NOT started: ${view.file_name} (${resp.reason})`);
       } else {

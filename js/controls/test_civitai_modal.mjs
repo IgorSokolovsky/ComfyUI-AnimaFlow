@@ -31,6 +31,13 @@ import {
   INSTALLED_KIND_LABELS,
   sortInstalledModels,
   installedSections,
+  DOWNLOAD_STATUS_ORDER,
+  DOWNLOAD_STATUS_LABELS,
+  DOWNLOAD_GROUP_ORDER,
+  DOWNLOAD_CONCURRENCY_OPTIONS,
+  downloadConcurrencyLabel,
+  downloadJobRow,
+  downloadSections,
 } from "./civitai_modal.mjs";
 import { _resetDownloadStateForTests, sessionGatedKeys, injectStyles as injectSearchStyles, queryFromModelName } from "./civitai_search.mjs";
 import { invalidateModelDetail, invalidateList, thumbUrl } from "./civitai_api.mjs";
@@ -1218,6 +1225,9 @@ await asyncTest("openCivitaiModal: the rail's chip filters add, dedupe, and remo
   const queries = [];
   stubFetch(async (url) => {
     const u = new URL(String(url), "http://x");
+    if (u.pathname.endsWith("/download/concurrency")) {
+      return jsonResponse({ max_concurrent: 1 }); // the modal's on-open concurrency POST -- not a search
+    }
     queries.push(Object.fromEntries(u.searchParams.entries()));
     return jsonResponse({ reason: "ok", message: "", results: [], next_cursor: null, public_only: false });
   });
@@ -1551,6 +1561,9 @@ await asyncTest("openCivitaiModal: typing alone fires nothing; the Search button
   const queries = [];
   stubFetch(async (url) => {
     const u = new URL(String(url), "http://x");
+    if (u.pathname.endsWith("/download/concurrency")) {
+      return jsonResponse({ max_concurrent: 1 }); // the modal's on-open concurrency POST -- not a search
+    }
     queries.push(Object.fromEntries(u.searchParams.entries()));
     return jsonResponse({ reason: "ok", message: "", results: [], next_cursor: null, public_only: false });
   });
@@ -1597,6 +1610,9 @@ await asyncTest("openCivitaiModal: a filter change re-searches immediately and u
   const queries = [];
   stubFetch(async (url) => {
     const u = new URL(String(url), "http://x");
+    if (u.pathname.endsWith("/download/concurrency")) {
+      return jsonResponse({ max_concurrent: 1 }); // the modal's on-open concurrency POST -- not a search
+    }
     queries.push(Object.fromEntries(u.searchParams.entries()));
     return jsonResponse({ reason: "ok", message: "", results: [], next_cursor: null, public_only: false });
   });
@@ -2193,7 +2209,7 @@ await asyncTest("openCivitaiModal: the default tab is Search (both rails exist; 
     await settle();
 
     const rails = findAll(handle.scrim, "wtn-cm-rail");
-    assert.equal(rails.length, 2, "Search's own rail and the Installed tab's own rail both exist in the DOM");
+    assert.equal(rails.length, 3, "Search's, the Installed tab's and the Downloads tab's own rails all exist in the DOM");
     // Search's own rail never has its `display` touched at all until a tab
     // switch happens (only the Installed pair starts with an explicit
     // `"none"`), so its untouched default is `undefined`, not the string
@@ -2839,6 +2855,429 @@ await asyncTest("openCivitaiModal: '← back to results' from an Installed card'
     _resetDownloadStateForTests();
     _resetModalForTests();
     resetInstalledListCache();
+  }
+});
+
+
+// =========================================================================
+// The Downloads tab (third top-level tab). Pure view-model first, DOM after.
+// =========================================================================
+
+test("Downloads constants are pinned: status order, labels, group order, concurrency 1..4", () => {
+  assert.deepEqual(DOWNLOAD_STATUS_ORDER, ["downloading", "queued", "ok", "error", "cancelled"]);
+  assert.deepEqual(Object.keys(DOWNLOAD_STATUS_LABELS).sort(), [...DOWNLOAD_STATUS_ORDER].sort(), "every status has a label");
+  assert.deepEqual(DOWNLOAD_GROUP_ORDER, ["downloading", "queued", "finished"]);
+  assert.deepEqual(DOWNLOAD_CONCURRENCY_OPTIONS, [1, 2, 3, 4]);
+  assert.match(downloadConcurrencyLabel(1), /queue/i, "1 says it IS the queue");
+  assert.equal(downloadConcurrencyLabel(3), "3 at once");
+});
+
+test("downloadJobRow: every status renders with a label, the right cancellability, and a terminal message when finished", () => {
+  const base = { job_id: "j", meta: { name: "My LoRA", kind: "loras", filename: "my.safetensors" }, bytes: 50, total: 100 };
+  const rows = Object.fromEntries(DOWNLOAD_STATUS_ORDER.map((st) => [st, downloadJobRow({ ...base, status: st, message: "" })]));
+  assert.equal(rows.downloading.statusLabel, "Downloading");
+  assert.equal(rows.downloading.cancellable, true);
+  assert.equal(rows.downloading.pct, 50);
+  assert.equal(rows.downloading.progressText, "50 B / 100 B");
+  assert.equal(rows.downloading.message, "", "an active row has no terminal message");
+  assert.equal(rows.queued.cancellable, true);
+  assert.equal(rows.queued.pct, null, "no bar for a job that hasn't started");
+  assert.equal(rows.ok.cancellable, false);
+  assert.equal(rows.ok.message, "Downloaded.");
+  assert.equal(rows.cancelled.message, "Cancelled.");
+  assert.equal(rows.error.message, "Download failed.");
+  assert.equal(downloadJobRow({ ...base, status: "error", message: "disk full" }).message, "disk full", "the server's own reason wins");
+  for (const r of Object.values(rows)) {
+    assert.equal(r.name, "My LoRA");
+    assert.equal(r.kindLabel, "LoRAs");
+    assert.ok(r.statusLabel.length > 0);
+  }
+});
+
+test("downloadJobRow: an unknown/garbage status round-trips honestly -- never blank, never throws, never cancellable", () => {
+  const r = downloadJobRow({ job_id: "j", status: "exploded", meta: {} });
+  assert.equal(r.status, "unknown");
+  assert.equal(r.statusLabel, "Unknown (exploded)");
+  assert.equal(r.cancellable, false);
+  assert.equal(downloadJobRow({ job_id: "j" }).statusLabel, "Unknown");
+  assert.equal(downloadJobRow({ job_id: "j", status: 42 }).statusLabel, "Unknown");
+  for (const garbage of [null, undefined, "str", 7, [], {}, { status: null, meta: "x", bytes: "NaN", total: -1 }]) {
+    const row = downloadJobRow(garbage);
+    assert.ok(row.name.length > 0, "a name is always produced");
+    assert.ok(row.statusLabel.length > 0, "a status label is always produced");
+  }
+});
+
+test("downloadJobRow: name falls back meta.name -> meta.filename -> job id; no total means no bar", () => {
+  assert.equal(downloadJobRow({ job_id: "j1", status: "ok", meta: { filename: "f.safetensors" } }).name, "f.safetensors");
+  assert.equal(downloadJobRow({ job_id: "j1", status: "ok", meta: {} }).name, "j1");
+  assert.equal(downloadJobRow({ job_id: "j1", status: "ok" }).name, "j1");
+  const r = downloadJobRow({ job_id: "j", status: "downloading", bytes: 2048, total: null, meta: {} });
+  assert.equal(r.pct, null);
+  assert.equal(r.progressText, "2 KB");
+});
+
+test("downloadSections: active and queued above finished; queue order oldest-first; finished newest-first; empty groups omitted", () => {
+  const jobs = [
+    { job_id: "f-old", status: "ok", created_at: 1, finished_at: 10, meta: {} },
+    { job_id: "q2", status: "queued", created_at: 6, meta: {} },
+    { job_id: "f-new", status: "error", created_at: 2, finished_at: 50, meta: {} },
+    { job_id: "d1", status: "downloading", created_at: 4, meta: {} },
+    { job_id: "q1", status: "queued", created_at: 5, meta: {} },
+    { job_id: "f-weird", status: "wat", created_at: 3, finished_at: 30, meta: {} },
+    { job_id: "c", status: "cancelled", created_at: 3, finished_at: 20, meta: {} },
+  ];
+  const sections = downloadSections(jobs);
+  assert.deepEqual(sections.map((s) => s.id), ["downloading", "queued", "finished"]);
+  assert.deepEqual(sections.map((s) => s.count), [1, 2, 4]);
+  assert.deepEqual(sections[1].rows.map((r) => r.jobId), ["q1", "q2"], "queue order: next to start is on top");
+  assert.deepEqual(sections[2].rows.map((r) => r.jobId), ["f-new", "f-weird", "c", "f-old"], "finished: newest first, unknown status included, not dropped");
+  assert.deepEqual(downloadSections([{ job_id: "x", status: "ok", meta: {} }]).map((s) => s.id), ["finished"]);
+});
+
+test("downloadSections: the empty case and garbage input yield no sections, never throw", () => {
+  assert.deepEqual(downloadSections([]), []);
+  assert.deepEqual(downloadSections(null), []);
+  assert.deepEqual(downloadSections(undefined), []);
+  assert.deepEqual(downloadSections("garbage"), []);
+  assert.deepEqual(downloadSections([null, 3, "x"]), []);
+});
+
+// -------------------------------------------------------------------------
+// DOM: the tab, the rows, polling lifecycle, the concurrency control.
+// -------------------------------------------------------------------------
+
+function downloadsTabBtnOf(root) {
+  return findAll(root, "wtn-cm-tab").find((t) => t.textContent === "Downloads");
+}
+function click(elm) {
+  elm.dispatch("click", { stopPropagation() {} });
+}
+function allText(root) {
+  const out = [];
+  (function walk(n) {
+    if (n.textContent && !n.children.length) {
+      out.push(n.textContent);
+    }
+    (n.children || []).forEach(walk);
+  })(root);
+  return out.join(" | ");
+}
+
+// A jobs-route stub that records every call. `state.jobs` is what
+// `/download/jobs` returns; POSTs are recorded in `state.posts`.
+function stubFetchForDownloads(state) {
+  state.jobsCalls = 0;
+  state.posts = [];
+  stubFetch(async (url, opts) => {
+    const u = String(url);
+    if (u.includes("/download/jobs")) {
+      state.jobsCalls += 1;
+      return jsonResponse({ jobs: state.jobs });
+    }
+    if (u.includes("/download/concurrency")) {
+      const n = JSON.parse(opts.body).n;
+      state.posts.push({ url: "concurrency", n });
+      return jsonResponse({ max_concurrent: n });
+    }
+    if (u.includes("/download/cancel")) {
+      state.posts.push({ url: "cancel", body: JSON.parse(opts.body) });
+      return jsonResponse({ reason: "cancelling", message: "" });
+    }
+    if (u.includes("/download/clear")) {
+      state.posts.push({ url: "clear" });
+      state.jobs = state.jobs.filter((j) => j.status === "queued" || j.status === "downloading");
+      return jsonResponse({ cleared: 1 });
+    }
+    return jsonResponse({ reason: "ok", message: "", results: [], next_cursor: null, public_only: false, models: [] });
+  });
+}
+
+const SAMPLE_JOBS = [
+  { job_id: "a", status: "downloading", bytes: 25, total: 100, message: "", meta: { name: "Running LoRA", kind: "loras" }, created_at: 1 },
+  { job_id: "b", status: "queued", bytes: 0, total: null, message: "", meta: { name: "Waiting Model", kind: "checkpoints" }, created_at: 2 },
+  { job_id: "c", status: "ok", bytes: 100, total: 100, message: "", meta: { name: "Done One", kind: "loras" }, created_at: 0, finished_at: 9 },
+];
+
+await asyncTest("Downloads tab: a third tab peer of Search/Installed; hidden by default, shows its own rail+main, lists rows grouped with Cancel only on active ones", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const state = { jobs: SAMPLE_JOBS };
+  stubFetchForDownloads(state);
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: 30 });
+    await settle();
+    const rails = findAll(handle.scrim, "wtn-cm-rail");
+    const mains = findAll(handle.scrim, "wtn-cm-main");
+    assert.equal(rails[2].style.display, "none");
+    assert.equal(mains[2].style.display, "none");
+    assert.equal(state.jobsCalls, 0, "nothing polls the job list while the tab is not open");
+
+    click(downloadsTabBtnOf(handle.scrim));
+    await settle();
+    assert.equal(rails[2].style.display, "");
+    assert.equal(mains[2].style.display, "");
+    assert.equal(rails[0].style.display, "none");
+    assert.ok(downloadsTabBtnOf(handle.scrim).classList.contains("wtn-cm-tab-active"));
+    assert.ok(!searchTabBtnOf(handle.scrim).classList.contains("wtn-cm-tab-active"));
+
+    const headings = findAll(handle.scrim, "wtn-cm-inst-heading").map((h) => h.textContent);
+    assert.deepEqual(headings, ["Downloading (1)", "Queued (1)", "Finished (1)"]);
+    const rows = findAll(handle.scrim, "wtn-cm-dl-row");
+    assert.equal(rows.length, 3);
+    assert.match(allText(rows[0]), /Running LoRA/);
+    assert.match(allText(rows[0]), /25%/);
+    assert.match(allText(rows[1]), /Waiting Model.*Queued/);
+    assert.match(allText(rows[2]), /Done One.*Done.*Downloaded\./);
+    assert.equal(findAll(rows[0], "wtn-cm-action-cancel").length, 1);
+    assert.equal(findAll(rows[1], "wtn-cm-action-cancel").length, 1, "a queued job can be cancelled too");
+    assert.equal(findAll(rows[2], "wtn-cm-action-cancel").length, 0, "a finished job has no Cancel");
+
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+await asyncTest("Downloads tab: Cancel POSTs that job's id; Clear finished POSTs /clear and the finished rows go; empty state is a quiet line", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const state = { jobs: SAMPLE_JOBS.map((j) => ({ ...j })) };
+  stubFetchForDownloads(state);
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: 30 });
+    await settle();
+    click(downloadsTabBtnOf(handle.scrim));
+    await settle();
+
+    click(findAll(findAll(handle.scrim, "wtn-cm-dl-row")[1], "wtn-cm-action-cancel")[0]);
+    await settle();
+    assert.deepEqual(state.posts.filter((p) => p.url === "cancel"), [{ url: "cancel", body: { job_id: "b" } }]);
+
+    const clearBtn = findAll(handle.scrim, "wtn-cm-dl-clear")[0];
+    assert.equal(clearBtn.disabled, false, "there is a finished row to clear");
+    click(clearBtn);
+    await settle();
+    assert.equal(state.posts.filter((p) => p.url === "clear").length, 1);
+    assert.equal(findAll(handle.scrim, "wtn-cm-dl-row").length, 2, "only the finished row went");
+    assert.equal(findAll(handle.scrim, "wtn-cm-dl-clear")[0].disabled, true, "nothing finished left to clear");
+
+    state.jobs = [];
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(findAll(handle.scrim, "wtn-cm-dl-row").length, 0);
+    assert.match(allText(findAll(handle.scrim, "wtn-cm-gridwrap")[2]), /No downloads\./);
+
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+await asyncTest("Downloads tab: an unknown status from the server renders as something honest, not a blank or a crash", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const state = { jobs: [{ job_id: "z", status: "kaboom", meta: { name: "Odd Job" } }, null, { garbage: true }] };
+  stubFetchForDownloads(state);
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: 30 });
+    await settle();
+    click(downloadsTabBtnOf(handle.scrim));
+    await settle();
+    assert.match(allText(findAll(handle.scrim, "wtn-cm-gridwrap")[2]), /Odd Job.*Unknown \(kaboom\)/);
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+await asyncTest("Downloads tab polling: runs only while the tab is open -- stops on switching away, restarts on return, and NO timer survives close()", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const state = { jobs: SAMPLE_JOBS };
+  stubFetchForDownloads(state);
+  // Track every timer the modal's poll schedules (a unique interval marks
+  // them), so "no timer survives" is asserted against the real scheduler.
+  const POLL_MS = 37;
+  const pending = new Set();
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms !== POLL_MS) {
+      return realSet(fn, ms, ...rest);
+    }
+    const h = realSet(() => {
+      pending.delete(h);
+      fn(...rest);
+    }, ms);
+    pending.add(h);
+    return h;
+  };
+  globalThis.clearTimeout = (h) => {
+    pending.delete(h);
+    return realClear(h);
+  };
+  const wait = (ms) => new Promise((resolve) => realSet(resolve, ms));
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: POLL_MS });
+    await wait(20);
+    assert.equal(pending.size, 0, "the Search tab schedules no poll timer");
+
+    click(downloadsTabBtnOf(handle.scrim));
+    await wait(POLL_MS * 4);
+    assert.ok(state.jobsCalls >= 3, `the open tab keeps polling (got ${state.jobsCalls})`);
+    assert.ok(pending.size <= 1, "at most one poll timer pending -- never a second chain");
+
+    click(searchTabBtnOf(handle.scrim));
+    assert.equal(pending.size, 0, "switching away cancels the pending timer immediately");
+    await wait(30); // let any already-in-flight fetch land
+    const after = state.jobsCalls;
+    await wait(POLL_MS * 4);
+    assert.equal(state.jobsCalls, after, "no further /download/jobs calls once the tab is not showing");
+    assert.equal(pending.size, 0);
+
+    click(downloadsTabBtnOf(handle.scrim));
+    await wait(POLL_MS * 3);
+    assert.ok(state.jobsCalls > after, "returning to the tab resumes polling");
+    assert.ok(pending.size <= 1);
+
+    handle.close();
+    assert.equal(pending.size, 0, "close() leaves no poll timer behind");
+    await wait(30);
+    const closedAt = state.jobsCalls;
+    await wait(POLL_MS * 4);
+    assert.equal(state.jobsCalls, closedAt, "and no poll runs after close()");
+    assert.equal(pending.size, 0);
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+await asyncTest("Concurrent-downloads control: defaults to 1, POSTs the value once on open, and persists + POSTs on change (clamped 1..4)", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const state = { jobs: [] };
+  stubFetchForDownloads(state);
+  const saved = {};
+  globalThis.window = { app: { extensionManager: { setting: { get: (id) => saved[id], set: (id, v) => { saved[id] = v; } } } } };
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc });
+    await settle();
+    assert.deepEqual(state.posts.filter((p) => p.url === "concurrency"), [{ url: "concurrency", n: 1 }], "once on open, with the default (the queue)");
+
+    const sel = findAll(handle.scrim, "wtn-select").find((e) => e.children.some((o) => /queue/i.test(o.textContent)));
+    assert.ok(sel, "the control renders in the Downloads rail");
+    assert.deepEqual(sel.children.map((o) => String(o.value)), ["1", "2", "3", "4"]);
+    assert.equal(String(sel.value), "1");
+
+    sel.value = "3";
+    sel.dispatch("change", { stopPropagation() {} });
+    await settle();
+    assert.equal(saved[SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY], 3, "persisted through the settings store");
+    assert.deepEqual(state.posts.filter((p) => p.url === "concurrency").pop(), { url: "concurrency", n: 3 });
+
+    sel.value = "99"; // out of range: clamps, never sends garbage
+    sel.dispatch("change", { stopPropagation() {} });
+    await settle();
+    assert.equal(saved[SETTING_IDS.CIVITAI_DOWNLOAD_CONCURRENCY], 4);
+    assert.deepEqual(state.posts.filter((p) => p.url === "concurrency").pop(), { url: "concurrency", n: 4 });
+
+    handle.close();
+
+    // A later open restores the persisted choice and tells the server.
+    state.posts.length = 0;
+    const handle2 = openCivitaiModal({ doc: makeDocStub() });
+    await settle();
+    const sel2 = findAll(handle2.scrim, "wtn-select").find((e) => e.children.some((o) => /queue/i.test(o.textContent)));
+    assert.equal(String(sel2.value), "4");
+    assert.deepEqual(state.posts.filter((p) => p.url === "concurrency"), [{ url: "concurrency", n: 4 }]);
+    handle2.close();
+  } finally {
+    delete globalThis.window;
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+await asyncTest("Search tab with overlapping downloads: each card shows its OWN job's progress, and the second Download is not disabled", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  const mk = (id, name) => ({
+    model_id: id, primary_version_id: id, name, type: "LORA", kind: "loras", base_model: "SDXL 1.0", stats: { downloads: 0 },
+    file_name: `${name}.safetensors`, download_url: `https://civitai.com/api/download/models/${id}`, size_kb: 1, installed: false, gated: false,
+    images: [], versions: null, tags: [], triggers: [], creator: "c",
+  });
+  const r1 = mk(101, "Alpha");
+  const r2 = mk(202, "Beta");
+  let starts = 0;
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/download/concurrency")) {
+      return jsonResponse({ max_concurrent: 2 });
+    }
+    if (u.includes("/download/start")) {
+      starts += 1;
+      return jsonResponse({ reason: starts === 1 ? "started" : "queued", message: "", job_id: `m-${starts}` });
+    }
+    if (u.includes("/download/progress")) {
+      return u.includes("m-1")
+        ? jsonResponse({ reason: "ok", status: "downloading", bytes: 70, total: 100, message: "" })
+        : jsonResponse({ reason: "ok", status: "queued", bytes: 0, total: null, message: "" });
+    }
+    return jsonResponse({ reason: "ok", message: "", results: [r1, r2], next_cursor: null, public_only: false });
+  });
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: 10 });
+    await settle();
+    const dl = () => findAll(handle.scrim, "wtn-cm-action").filter((e) => e.textContent === "↓ Download");
+    assert.equal(dl().length, 2);
+    click(dl()[0]);
+    await settle();
+    assert.equal(dl().length, 1);
+    assert.ok(!dl()[0].disabled, "the server queues a second download -- the button must stay enabled");
+    click(dl()[0]);
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const cards = findAll(handle.scrim, "wtn-cm-card");
+    assert.equal(cards.length, 2);
+    const t0 = allText(cards[0]);
+    const t1 = allText(cards[1]);
+    assert.match(t0, /Alpha/);
+    assert.match(t0, /70%/, "card 1 shows its own progress");
+    assert.doesNotMatch(t0, /queued/);
+    assert.match(t1, /queued/, "card 2 shows it is queued");
+    assert.doesNotMatch(t1, /70%/, "card 2 must not show card 1's progress");
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
   }
 });
 
