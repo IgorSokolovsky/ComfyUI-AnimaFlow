@@ -41,7 +41,7 @@ import {
   downloadJobRow,
   downloadSections,
 } from "./civitai_modal.mjs";
-import { _resetDownloadStateForTests, sessionGatedKeys, injectStyles as injectSearchStyles, queryFromModelName } from "./civitai_search.mjs";
+import { _resetDownloadStateForTests, startDownloadJob, patchOrRenderOnce, sessionGatedKeys, injectStyles as injectSearchStyles, queryFromModelName } from "./civitai_search.mjs";
 import { invalidateModelDetail, invalidateList, thumbUrl } from "./civitai_api.mjs";
 import { SETTING_IDS } from "../shared/settings.mjs";
 
@@ -3585,6 +3585,176 @@ await asyncTest("detail view: a progress tick keeps the detail view's nodes (hos
     await tick();
     assert.notEqual(host.children[0], view, "a terminal transition repaints the detail view");
     assert.ok(findAll(host, "wtn-cm-action-installed").length >= 1);
+  });
+});
+
+// ---- a failed patch never re-renders more than once per job ----------------
+// Owner-reported (still, after the first fix): the version menu kept closing.
+// A tick whose job had NO progress handle fell back to a full render, and that
+// render registered no handle either, so it repeated every poll, forever.
+// Real way to get there: a `kind: null` card is "downloading" for its key (so
+// the banner skips it) yet draws no readout.
+async function noHandleFixture(fn) {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  const mute = makeResult({ modelId: 1, versionId: 1, name: "Mute", kind: null, type: "Wildcards" });
+  const real = makeResult({ modelId: 2, versionId: 2, name: "Real", kind: "loras" });
+  const state = { results: [mute, real], progressCalls: 0, bytes: 5, status: "downloading" };
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/download/concurrency")) {
+      return jsonResponse({ max_concurrent: 2 });
+    }
+    if (u.includes("/download/progress")) {
+      state.progressCalls += 1;
+      return jsonResponse({ reason: "ok", message: "", status: state.status, bytes: state.bytes, total: 100 });
+    }
+    if (u.includes("/download/start")) {
+      return jsonResponse({ reason: "started", message: "", job_id: "nh-1" });
+    }
+    return jsonResponse({ reason: "ok", message: "", results: state.results, next_cursor: null, public_only: false });
+  });
+  try {
+    const handle = openCivitaiModal({ doc: makeDocStub(), pollIntervalMs: 5 });
+    await settle();
+    const mutes = () => findAll(handle.scrim, "wtn-cm-card").find((c) => allText(c).includes("Mute"));
+    const realCard = () => findAll(handle.scrim, "wtn-cm-card").find((c) => allText(c).includes("Real"));
+    await fn({ handle, state, mutes, realCard, key: "1:1" });
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+  }
+}
+const startMute = (key) => startDownloadJob({ kind: "loras", filename: "m.safetensors", downloadUrl: "u", key, name: "Mute" }, 5);
+async function untilProgressCalls(state, n) {
+  const start = Date.now();
+  while (state.progressCalls < n && Date.now() - start < 3000) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(state.progressCalls >= n, `saw ${n} progress ticks`);
+}
+
+await asyncTest("no-handle job: 10 consecutive downloading ticks never replace a single node after the first render", async () => {
+  await noHandleFixture(async ({ handle, state, mutes, realCard, key }) => {
+    await startMute(key);
+    await settle();
+    // The job is in the grid but drew no readout; the banner skips it too.
+    assert.equal(findAll(mutes(), "wtn-cm-bar").length, 1, "the card is in downloading shape (bar)");
+    assert.equal(findAll(mutes(), "wtn-cm-actioncol-row").length, 0, "...but registered no readout handle");
+    const card = mutes();
+    const other = realCard();
+    const grid = card.parentNode;
+    let paints = 0;
+    const realAppend = grid.appendChild.bind(grid);
+    grid.appendChild = (n) => {
+      paints += 1;
+      return realAppend(n);
+    };
+    const before = state.progressCalls;
+    await untilProgressCalls(state, before + 10);
+    assert.equal(paints, 0, "ZERO grid renders across 10 ticks");
+    assert.equal(mutes(), card, "the card node was never replaced");
+    assert.equal(realCard(), other, "neither was a neighbour");
+    assert.equal(mutes().parentNode, grid);
+    assert.equal(grid.children.indexOf(card), grid.children.indexOf(mutes()));
+  });
+});
+
+await asyncTest("no-handle job: a terminal transition still re-renders (the card stops being 'downloading') and clears the record", async () => {
+  await noHandleFixture(async ({ state, mutes, key }) => {
+    await startMute(key);
+    await settle();
+    const card = mutes();
+    await untilProgressCalls(state, state.progressCalls + 3);
+    assert.equal(mutes(), card);
+    state.status = "ok";
+    await new Promise((r) => setTimeout(r, 60));
+    assert.notEqual(mutes(), card, "terminal = full render");
+    assert.equal(findAll(mutes(), "wtn-cm-bar").length, 0, "no longer downloading");
+  });
+});
+
+await asyncTest("no-handle job: when the grid's contents change (new search), the job gets exactly ONE more render, then none", async () => {
+  await noHandleFixture(async ({ handle, state, mutes, key }) => {
+    await startMute(key);
+    await settle();
+    await untilProgressCalls(state, state.progressCalls + 3);
+    // Count renders exactly: every grid paint appends the card once.
+    const grid = mutes().parentNode;
+    let paints = 0;
+    const realAppend = grid.appendChild.bind(grid);
+    grid.appendChild = (n) => {
+      if (allText(n).includes("Mute")) {
+        paints += 1;
+      }
+      return realAppend(n);
+    };
+    // A new search returns the same (still handle-less) card as a NEW node.
+    const searchBtn = findAll(handle.panel, "wtn-cm-search-btn")[0];
+    searchBtn.disabled = false; // same query is normally disabled -- force it
+    click(searchBtn);
+    await untilProgressCalls(state, state.progressCalls + 15);
+    // Two paints: the search's own render, then the job's ONE render (the
+    // record was cleared, so a card that appears later gets it). Then none.
+    assert.equal(paints, 2, `search render + one job render, then nothing (saw ${paints})`);
+  });
+});
+
+await asyncTest("on-screen job: its first tick renders once (shape change), later ticks patch in place with no node replacement", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    const gamma = cardOf(handle, "Gamma");
+    prog["m-3"] = { status: "downloading", bytes: 5, total: 100 };
+    click(findAll(gamma, "wtn-cm-action").find((e) => e.textContent === "↓ Download"));
+    await settle();
+    await tick();
+    const after = cardOf(handle, "Gamma");
+    assert.notEqual(after, gamma, "first tick changed the card's shape: one render");
+    for (const b of [30, 40, 50]) {
+      prog["m-3"] = { status: "downloading", bytes: b, total: 100 };
+      await tick();
+      assert.equal(cardOf(handle, "Gamma"), after, "no replacement on later ticks");
+      assert.match(allText(after), new RegExp(`${b}%`));
+    }
+  });
+});
+
+await asyncTest("patchOrRenderOnce: renders once when no handle appears, then never again for that key; a render that registers a handle is followed by patching", () => {
+  const map = new Map();
+  const noTarget = new Set();
+  let renders = 0;
+  const job = { key: "k", status: "downloading", bytes: 1, total: 10 };
+  for (let i = 0; i < 10; i += 1) {
+    patchOrRenderOnce(map, noTarget, job, () => { renders += 1; });
+  }
+  assert.equal(renders, 1);
+  noTarget.clear();
+  const label = { textContent: "" };
+  const fill = { style: {} };
+  patchOrRenderOnce(map, noTarget, job, () => { renders += 1; map.set("k", [{ label, fill }]); });
+  assert.equal(renders, 2);
+  patchOrRenderOnce(map, noTarget, { ...job, bytes: 5 }, () => { renders += 1; });
+  assert.equal(renders, 2, "handle present: patched in place");
+  assert.equal(label.textContent, "50%");
+});
+
+await asyncTest("banner follows the SELECTED version: with a non-default version chosen, the default version's in-flight job gets a banner row (a handle), so its ticks patch instead of re-rendering", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    const sel = findAllByTag(cardOf(handle, "Alpha"), "select")[0];
+    sel.value = "1011";
+    sel.dispatch("change", { stopPropagation() {} });
+    await settle();
+    assert.ok(findAll(handle.scrim, "wtn-cm-active").some((r) => allText(r).includes("v1.safetensors")), "banner row for the job whose card is not drawn");
+    const alpha = cardOf(handle, "Alpha");
+    const beta = cardOf(handle, "Beta");
+    for (const b of [40, 50, 60]) {
+      prog["m-1"] = { status: "downloading", bytes: b, total: 100 };
+      await tick();
+      assert.equal(cardOf(handle, "Alpha"), alpha);
+      assert.equal(cardOf(handle, "Beta"), beta);
+      assert.ok(findAll(handle.scrim, "wtn-cm-active").some((r) => allText(r).includes(`${b}%`)), "banner shows the new number");
+    }
   });
 });
 

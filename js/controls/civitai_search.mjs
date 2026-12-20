@@ -619,6 +619,30 @@ export function patchProgress(map, job) {
   return true;
 }
 
+/** `patchProgress`, with a BOUNDED full-render fallback. A tick that finds no
+ * handle runs `render()` ONCE (the job's first tick: its card must change
+ * shape). If that render still leaves no handle for the key, nothing on screen
+ * shows this job, so the key goes into `noTarget` and every later tick for it
+ * is a no-op -- never a repaint per poll tick (owner-reported: an open version
+ * menu kept snapping shut). The caller clears `noTarget` whenever the surface's
+ * contents change (so a card that appears LATER still gets its one render) and
+ * when the job ends. Returns whether anything was patched or rendered. */
+export function patchOrRenderOnce(map, noTarget, job, render) {
+  if (patchProgress(map, job)) {
+    return true;
+  }
+  if (noTarget.has(job.key)) {
+    return false;
+  }
+  render();
+  const list = map.get(job.key);
+  if (!list || !list.length) {
+    noTarget.add(job.key);
+    return false;
+  }
+  return true;
+}
+
 /** What a card/banner shows beside its bar for `job`: `"queued"` while it
  * waits for a slot, else the whole-number percentage, else `"…"` for an
  * unknown total. Never throws on a garbage job. */
@@ -1692,6 +1716,9 @@ export function openCivitaiSearch({
   // open version <select> shut every ~800ms). Cleared at the top of the
   // render that owns them, so they never hold a detached node.
   const listProgress = new Map();
+  // Keys whose last fallback render left nothing on screen to patch -- see
+  // `patchOrRenderOnce`. Cleared by every non-tick render (`renderList`).
+  const listNoTarget = new Set();
 
   function renderActive() {
     activeHost.innerHTML = "";
@@ -2027,6 +2054,11 @@ export function openCivitaiSearch({
   }
 
   function renderList() {
+    listNoTarget.clear();
+    paintList();
+  }
+
+  function paintList() {
     // §7c-iv -- every card built by this pass shares this new generation, so
     // a previously-built card's own thumbnail retry/advance timer (captured
     // under the OLD generation) can tell it is now stale, even though the
@@ -2305,9 +2337,7 @@ export function openCivitaiSearch({
     if (job && job.key && job.status && isActiveDownloadStatus(job.status)) {
       // A progress tick: patch what is on screen, replace nothing. Full
       // render only when this tick changes a shape (the job's first tick).
-      if (!patchProgress(listProgress, job)) {
-        renderList();
-      }
+      patchOrRenderOnce(listProgress, listNoTarget, job, paintList);
       return;
     }
     renderList();
@@ -2520,6 +2550,7 @@ export function openModelDetailPanel({
   let closed = false;
   let actionMessage = null;
   const panelProgress = new Map();
+  const panelNoTarget = new Set(); // see `patchOrRenderOnce`; cleared by every non-tick render
 
   function currentLevel() {
     return levelLabelToInt(getSetting(SETTING_IDS.CIVITAI_BROWSING_LEVEL, SETTING_DEFAULTS[SETTING_IDS.CIVITAI_BROWSING_LEVEL]));
@@ -2632,6 +2663,11 @@ export function openModelDetailPanel({
   }
 
   function render() {
+    panelNoTarget.clear();
+    paint();
+  }
+
+  function paint() {
     host.innerHTML = "";
     panelProgress.clear();
     const built = buildModelDetailView({
@@ -2689,9 +2725,10 @@ export function openModelDetailPanel({
       // Progress tick: patch the readout in place (an open version <select>
       // must survive). Rebuild only if this is THIS view's job and it has no
       // readout yet (its first tick); another model's job changes nothing here.
-      if (!patchProgress(panelProgress, job)
-        && resultKey(resolveVersionView(result, currentVersionId)) === job.key) {
-        render();
+      if (resultKey(resolveVersionView(result, currentVersionId)) === job.key) {
+        patchOrRenderOnce(panelProgress, panelNoTarget, job, paint);
+      } else {
+        patchProgress(panelProgress, job);
       }
       return;
     }

@@ -145,6 +145,7 @@ import {
   isActiveDownloadStatus,
   registerProgress,
   patchProgress,
+  patchOrRenderOnce,
   downloadProgressLabel,
   subscribeDownloadState,
   getDownloadStateForKey,
@@ -2037,12 +2038,20 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   // ever hold nodes that are currently in the tree (never a detached one).
   const gridProgress = new Map(); // key -> [{label, fill}] (cards + the banner rows)
   const detailProgress = new Map(); // key -> [{label, fill}] (the detail view's readout)
+  // Keys whose last fallback render left nothing on screen to patch (see
+  // `patchOrRenderOnce`). Cleared by every non-tick render of that surface.
+  const gridNoTarget = new Set();
+  const detailNoTarget = new Set();
 
   function renderActive() {
     activeHost.innerHTML = "";
     // One banner row per tracked job whose own card isn't visible in the
     // current results (downloads overlap now -- there can be several).
-    const shownKeys = new Set(results.map((r) => resultKey(resolveVersionView(r))));
+    // Compare the view each card actually DRAWS (its selected version), not the
+    // default one: with a non-default version selected, a job for the default
+    // version has no card, and suppressing its banner left it with no handle
+    // at all -- so every tick fell through to a full re-render.
+    const shownKeys = new Set(results.map((r) => resultKey(resolveVersionView(r, selectedVersions.get(r.model_id)))));
     for (const job of getActiveDownloadStates()) {
       if (shownKeys.has(job.key)) {
         continue;
@@ -2303,6 +2312,11 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   }
 
   function renderGrid() {
+    gridNoTarget.clear();
+    paintGrid();
+  }
+
+  function paintGrid() {
     renderGeneration += 1;
     gridProgress.clear();
     renderActive();
@@ -2486,6 +2500,11 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   }
 
   function renderDetailHost() {
+    detailNoTarget.clear();
+    paintDetailHost();
+  }
+
+  function paintDetailHost() {
     detailHost.innerHTML = "";
     detailProgress.clear();
     if (!detailResult) {
@@ -2716,12 +2735,12 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       // nothing, so an open <select> / scroll position / focus survives. A
       // full render only when this tick CHANGES a shape (the job's first
       // tick -- its card has no progress handle yet).
-      if (!patchProgress(gridProgress, job)) {
-        renderGrid();
-      }
-      if (detailResult && !patchProgress(detailProgress, job)) {
+      patchOrRenderOnce(gridProgress, gridNoTarget, job, paintGrid);
+      if (detailResult) {
         if (resultKey(resolveVersionView(detailResult)) === job.key) {
-          renderDetailHost();
+          patchOrRenderOnce(detailProgress, detailNoTarget, job, paintDetailHost);
+        } else {
+          patchProgress(detailProgress, job);
         }
       }
       return;

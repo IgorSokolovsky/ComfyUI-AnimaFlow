@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 
 import {
   DEFAULT_ROOT_DISPLAY,
+  patchOrRenderOnce,
   TYPE_LABEL_FOR_KIND,
   formatCompactCount,
   downloadPercent,
@@ -3607,6 +3608,68 @@ await asyncTest("openModelDetailPanel: a progress tick patches the readout and k
     restoreFetch();
     _resetDownloadStateForTests();
   }
+});
+
+await asyncTest("openCivitaiSearch: ticks for a job with no card in the list never re-render the list (banner patches in place) -- 10 ticks, zero paints", async () => {
+  _resetDownloadStateForTests();
+  const only = makeResult({ modelId: 71, versionId: 71, name: "Listed" });
+  let progressCalls = 0;
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/search")) {
+      return jsonResponse({ reason: "ok", message: "", results: [only], next_cursor: null, public_only: false });
+    }
+    if (u.includes("/download/progress")) {
+      progressCalls += 1;
+      return jsonResponse({ reason: "ok", message: "", status: "downloading", bytes: progressCalls, total: 100 });
+    }
+    if (u.includes("/download/start")) {
+      return jsonResponse({ reason: "started", message: "", job_id: "off-1" });
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  });
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiSearch({ ctx: { doc, getCanvasEl: () => null }, anchorEl: doc.createElement("button"), kind: "loras", pollIntervalMs: 5 });
+    await settle();
+    await startDownloadJob({ kind: "loras", filename: "x.safetensors", downloadUrl: "u", key: "999:999", name: "Elsewhere" }, 5);
+    await settle();
+    const card = findAll(handle.overlay, "wtn-cs-card")[0];
+    const listEl = card.parentNode;
+    let paints = 0;
+    const realAppend = listEl.appendChild.bind(listEl);
+    listEl.appendChild = (n) => {
+      paints += 1;
+      return realAppend(n);
+    };
+    const start = progressCalls;
+    for (let i = 0; i < 400 && progressCalls < start + 10; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(progressCalls >= start + 10, "saw 10 ticks");
+    assert.equal(paints, 0, "no list repaint across 10 ticks");
+    assert.equal(findAll(handle.overlay, "wtn-cs-card")[0], card, "the card node was never replaced");
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+await asyncTest("patchOrRenderOnce (list/panel guard): one render when nothing registers, none after; a registered handle is patched, never re-rendered", () => {
+  const map = new Map();
+  const noTarget = new Set();
+  let renders = 0;
+  const job = { key: "k", status: "downloading", bytes: 1, total: 10 };
+  for (let i = 0; i < 10; i += 1) {
+    patchOrRenderOnce(map, noTarget, job, () => { renders += 1; });
+  }
+  assert.equal(renders, 1);
+  const fill = { style: {} };
+  map.set("k", [{ label: null, fill }]);
+  patchOrRenderOnce(map, noTarget, { ...job, bytes: 4 }, () => { renders += 1; });
+  assert.equal(renders, 1);
+  assert.equal(fill.style.width, "40%");
 });
 
 console.log(`\n${count - failures}/${count} passed`);
