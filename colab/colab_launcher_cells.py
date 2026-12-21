@@ -127,7 +127,8 @@ DEFAULT_CONFIG = {
     "settings": {"packs_update_mode": "pull", "env_force_reqs": False, "tail_lines": 40,
                  "comfy_ref_mode": "master", "comfy_ref": "v0.28.3",
                  "frontend_override": False,
-                 "frontend_version": "Comfy-Org/ComfyUI_frontend@1.48.5"},
+                 "frontend_version": "Comfy-Org/ComfyUI_frontend@1.48.5",
+                 "ngx_unsigned_load": False},
     "node_packs": [
         {"name": "ComfyUI-AnimaFlow",             "url": "https://github.com/IgorSokolovsky/ComfyUI-AnimaFlow.git",    "enabled": True},
         {"name": "ComfyUI_IPAdapter_plus",        "url": "https://github.com/cubiq/ComfyUI_IPAdapter_plus.git",        "enabled": True},
@@ -564,6 +565,8 @@ def sync_packs(cfg, log):
         if mode == "skip":
             log("   · exists — skipping"); continue
         before = _git_head(path)
+        if name in DRIVE_LINK_PACKS:
+            revert_drive_link_patch(path, log)
         _run(["git", "-C", path, "pull", "--ff-only"], log)
         after = _git_head(path)
         if before != after:
@@ -573,8 +576,91 @@ def sync_packs(cfg, log):
         if before != after or mode == "force":
             _install_reqs(path, log); installed += 1
     log(f"✔ Done · {installed} pack(s) touched requirements.")
+    apply_drive_link_patch(log)
     _PREWARM_DONE.clear()   # new/updated pack files are cold again
     timing_summary(log, note="packs")
+
+# ---- Drive hardlink compatibility -------------------------------------------
+# Google Drive's FUSE mount has no hardlinks: os.link() there fails with EPERM
+# (errno 1), always. A pack that backs a file up by hardlinking it before an
+# overwrite therefore cannot publish to Drive -- ComfyUI-Easy-Media's
+# publish_h3_project_artifacts() does exactly that, and it kills a finished render
+# at the final step, AFTER the sampling is paid for (measured 2026-12-21: 318 s of
+# H3 sampling lost to it, twice).
+#
+# custom_nodes is a symlink to Drive, so a hand-applied patch does persist across a
+# cold start. What breaks it is sync_packs' own `git pull --ff-only`: a locally
+# modified file makes the pull refuse, so the pack silently stops updating. Hence
+# the pair below -- revert ours before pulling, re-apply after -- which keeps both
+# the fix and the updates.
+DRIVE_LINK_PACKS = ["ComfyUI-Easy-Media"]
+_LINK_MARKER = "_link_or_copy"
+_LINK_HELPER = '''
+
+def _link_or_copy(src, dst):
+    """Drive/FUSE has no hardlinks (EPERM) -- fall back to a copy.
+    Injected by the AnimaFlow Colab launcher (DRIVE_LINK_PACKS); safe to delete."""
+    import os as _os, shutil as _shutil
+    try:
+        if _os.path.lexists(dst):
+            _os.remove(dst)
+    except OSError:
+        pass
+    try:
+        _os.link(src, dst)
+    except OSError:
+        _shutil.copy2(src, dst)
+'''
+
+def _pack_py_files(pack_dir):
+    for root, dirs, files in os.walk(pack_dir):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for f in files:
+            if f.endswith(".py"):
+                yield os.path.join(root, f)
+
+def _read_text(path):
+    try:
+        return open(path, encoding="utf-8").read()
+    except Exception:
+        return None
+
+def revert_drive_link_patch(pack_dir, log):
+    """Restore the pristine file before a pull, so --ff-only doesn't refuse.
+    Only touches files carrying OUR marker -- a hand edit is left alone."""
+    if not os.path.isdir(os.path.join(pack_dir, ".git")):
+        return
+    for path in _pack_py_files(pack_dir):
+        src = _read_text(path)
+        if src is None or _LINK_MARKER not in src:
+            continue
+        rel = os.path.relpath(path, pack_dir)
+        subprocess.run(["git", "-C", pack_dir, "checkout", "--", rel],
+                       capture_output=True)
+        log(f"   · reverted Drive link patch on {rel} before pull")
+
+def apply_drive_link_patch(log, packs=None):
+    """Rewrite os.link( -> _link_or_copy( in the packs that need it. Idempotent:
+    a file already carrying the marker is skipped, so calling this on every launch
+    costs one directory walk and nothing else."""
+    done = []
+    for name in (packs if packs is not None else DRIVE_LINK_PACKS):
+        pack_dir = os.path.join(CN_DIR, name)
+        if not os.path.isdir(pack_dir):
+            continue
+        for path in _pack_py_files(pack_dir):
+            src = _read_text(path)
+            if src is None or "os.link(" not in src or _LINK_MARKER in src:
+                continue
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(src.replace("os.link(", _LINK_MARKER + "(") + _LINK_HELPER)
+                done.append(os.path.relpath(path, CN_DIR))
+            except Exception as e:
+                log(f"   ⚠ Drive link patch failed on {path}: {e}")
+    if done:
+        log("▸ Drive hardlink patch applied → " + ", ".join(done))
+    return done
 
 def install_all_reqs(cfg, log, force=False):
     """Install requirements.txt for every enabled pack in ONE pip pass → Drive deps.
@@ -617,7 +703,17 @@ def install_extra_pip(text, log, force=False):
         log(f"▸ installing {len(pkgs)} missing package(s) → Drive deps")
     else:
         log(f"▸ Force: (re)installing {len(pkgs)} package(s) → Drive deps")
-    base = PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS] + (["--upgrade"] if force else [])
+    # --upgrade ALWAYS, not only on Force. With --target, pip SKIPS a package whose
+    # directory already exists and still reports "Successfully installed" -- the only
+    # hint is a WARNING ("Target directory ... already exists. Specify --upgrade to
+    # force replacement."), which scrolls past in a long log. On 2026-12-21 that lie
+    # cost a restart and a failed render: a SageAttention wheel read as installed
+    # while the old files were still in place. PY_DEPS persists on Drive, so the
+    # stale directory is permanent and the trap fires every session until forced.
+    # only-if-needed is already pip's default strategy; naming it keeps a future pip
+    # default from widening this into "upgrade every dependency in PY_DEPS".
+    base = PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS,
+                  "--upgrade", "--upgrade-strategy", "only-if-needed"]
     if _run(base + pkgs, log, extra_env=_pydeps_env()) != 0:
         # one bad/unbuildable package (e.g. a typo or an abandoned project) fails the
         # whole batch — retry per-package so the good ones still land and the culprit
@@ -944,7 +1040,7 @@ def _kill_orphan_comfy(log):
     log("   · :8188 free" if freed else "   ⚠ :8188 still bound after SIGKILL")
     return freed
 
-def launch_comfy(token, log, set_status, set_url, frontend=""):
+def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=False):
     """Start ComfyUI and wait (SYNCHRONOUSLY) until :8188 answers, then open the
     tunnel. Synchronous on purpose: in Colab, log lines only stream to the browser
     during blocking main-thread execution — an asyncio/thread waiter would run
@@ -983,6 +1079,9 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
         with timed("pre-warm Drive cache", log):
             prewarm_drive(PREWARM_PATHS, log)
         _PREWARM_DONE["done"] = True
+    # Cheap (one directory walk) and idempotent, so it runs on every launch rather
+    # than only after a pack sync -- a session that skips Sync still gets the fix.
+    apply_drive_link_patch(log)
     log("▸ starting ComfyUI…")
     # -u + PYTHONUNBUFFERED so ComfyUI flushes to the log file promptly.
     # No PYTHONPATH on purpose: ComfyUI picks up PY_DEPS via the .pth file, which
@@ -1000,10 +1099,24 @@ def launch_comfy(token, log, set_status, set_url, frontend=""):
     # with three exits (ready / exited early / 30-min timeout), and each one wants
     # its own label. A context manager would collapse them into one number.
     _boot_t0 = time.monotonic()
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    if ngx_unsigned:
+        # NVIDIA's NGX core verifies a signature embedded in each feature snippet
+        # before loading it. The snippets inside the nvidia-vfx wheel fail that check
+        # on Linux -- auditwheel/patchelf rewrite ELF RPATHs when the wheel is built,
+        # which changes the bytes the signature covers -- so every Maxine effect dies
+        # with NvVFX_Load ... code -14 (NVCV_ERR_FEATURENOTFOUND), a message that
+        # points at a missing feature rather than a rejected one. Verified on an L4,
+        # driver 580.82.07, nvidia-vfx 0.2.1.0: -14 without this, loads with it.
+        # Documented by NVIDIA in README/ngx.html, "Configuring the NGX Signed Load
+        # Mechanism". OFF by default on purpose -- it disables a real integrity check
+        # for the whole ComfyUI process, so it stays an explicit opt-in.
+        env["__NV_SIGNED_LOAD_CHECK"] = "none"
+        log("   · NGX signed-load check DISABLED (RTX VSR / nvidia-vfx)")
     COMFY_PROC = subprocess.Popen(
         argv,
         cwd=COMFY_PATH, stdout=logf, stderr=subprocess.STDOUT,
-        env=dict(os.environ, PYTHONUNBUFFERED="1"),
+        env=env,
         start_new_session=True)   # own process group → Stop can kill it + any children cleanly
 
     ready = False
@@ -1525,6 +1638,29 @@ fe_help = widgets.HTML(
     "can never be promoted onto a subgraph in ANY version — not a pin issue."
     "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
 
+ngx_on = widgets.Checkbox(value=cfg["settings"].get("ngx_unsigned_load", False),
+                          description="Allow unsigned NGX", indent=False,
+                          layout={"width": "260px"})
+ngx_help = widgets.HTML(
+    "<span class='cc-help' onclick=\"this.classList.toggle('open')\">&#9432;"
+    "<span class='cc-pop'>"
+    "Sets <code>__NV_SIGNED_LOAD_CHECK=none</code> for the ComfyUI process.<br><br>"
+    "<b>Turn it on</b> if an RTX VSR / nvidia-vfx node fails with "
+    "<code>NvVFX_Load failed … (code -14)</code>. The NGX core verifies a signature "
+    "inside each feature library, and the ones shipped in the <code>nvidia-vfx</code> "
+    "wheel fail it on Linux: building the wheel rewrites ELF RPATHs, which changes "
+    "the bytes the signature covers. The files are authentic NVIDIA ones — confirmed "
+    "by hash against a fresh download — they are just no longer byte-identical to "
+    "what was signed.<br><br>"
+    "<b>Cost:</b> it switches off that integrity check for the whole process, not "
+    "just for nvvfx. Reasonable when the only NGX snippets present came from "
+    "NVIDIA's own wheel; not something to leave on by habit.<br><br>"
+    "Verified on L4 / driver 580.82.07 / nvidia-vfx 0.2.1.0 — <code>-14</code> "
+    "without it, loads with it. Restart to apply."
+    "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
+def _ngx_change(c): cfg["settings"]["ngx_unsigned_load"] = c["new"]; ui_save()
+ngx_on.observe(_ngx_change, names="value")
+
 def _fe_on_change(c):
     cfg["settings"]["frontend_override"] = c["new"]
     fe_ver.disabled = not c["new"]
@@ -1542,19 +1678,20 @@ def _wanted_frontend():
 def _do_launch(_):
     launch_log.clear()
     launch_comfy(pinggy_token.value.strip(), launch_log, set_status, set_url,
-                 _wanted_frontend())
+                 _wanted_frontend(), ngx_on.value)
 launch_btn.on_click(_do_launch)
 stop_btn.on_click(lambda _: stop_comfy(launch_log, set_status, set_url))
 def _restart(_):
     stop_comfy(launch_log, set_status, set_url)
     time.sleep(3)   # let port :8188 fully release before the new bind (blocking, like launch)
     launch_comfy(pinggy_token.value.strip(), launch_log, set_status, set_url,
-                 _wanted_frontend())
+                 _wanted_frontend(), ngx_on.value)
 restart_btn.on_click(_restart)
 set_status("running" if comfy_running() else "stopped")
 sec_launch = widgets.VBox([
     pinggy_token, pinggy_remember,
     widgets.HBox([fe_on, fe_help, fe_ver]),
+    widgets.HBox([ngx_on, ngx_help]),
     widgets.HBox([launch_btn, restart_btn, stop_btn]),
     url_html, launch_log.w])
 
@@ -1596,6 +1733,7 @@ def _reset(_):
     comfy_ref.value  = cfg["settings"]["comfy_ref"]
     fe_on.value      = cfg["settings"]["frontend_override"]
     fe_ver.value     = cfg["settings"]["frontend_version"]
+    ngx_on.value     = cfg["settings"].get("ngx_unsigned_load", False)
     pip_text.value   = cfg["extra_pip"]
     pinggy_remember.value = cfg["tunnel"]["remember_token"]
     pinggy_token.value    = cfg["tunnel"].get("pinggy_token", "")
