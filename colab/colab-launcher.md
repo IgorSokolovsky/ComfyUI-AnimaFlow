@@ -553,8 +553,16 @@ def finish_template_media_install(job, log, wait_s=None):
         log(f"   · waiting up to {wait_s}s for template media to finish…")
         th.join(wait_s)
     if th.is_alive():
+        # The Restart alone is not enough: ComfyUI's cache middleware sends a 404 for
+        # an image with Cache-Control "public, max-age=3600", so the browser keeps
+        # each thumbnail it already failed on for an hour, and a hard refresh doesn't
+        # clear it (the template browser loads them after page load). Measured
+        # 2026-12-22: "404 Not Found (from disk cache)" half an hour after the server
+        # was serving 200.
         log("   ⚠ template media still downloading — starting ComfyUI without it. "
-            "Thumbnails appear after the next Restart.")
+            "Thumbnails appear after the next Restart; in a tab that already "
+            "showed them missing, tick DevTools → Network → Disable cache "
+            "(ComfyUI tells browsers to keep image 404s for 1 h).")
         return False
     took = _fmt_dur(time.monotonic() - job["t0"])
     if job["rc"] == 0:
