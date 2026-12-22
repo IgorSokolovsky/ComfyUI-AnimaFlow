@@ -27,6 +27,21 @@ The 109 MB clone, which looked like an obvious target, is **7.5 seconds**. Don't
 Bootstrap overall: ~4m 37s → **~66s**. 659 MB of workflow-template *media* no longer
 installed (`SKIP_TEMPLATE_MEDIA`), and `PIP_CACHE` off Drive.
 
+**Thumbnails restored at launch (2026-12-22).** Skipping the media cost the templates
+browser every thumbnail — each `/templates/*.webp` 404s. They come back without the
+bootstrap paying for them: `start_template_media_install` fetches the media packages
+in a background thread the moment Launch is pressed, overlapping the Drive pre-warm,
+and `finish_template_media_install` collects it just before ComfyUI starts (waiting at
+most `TEMPLATE_MEDIA_WAIT_S`, then starting without it).
+
+It cannot run *after* launch, which was the first idea: ComfyUI builds its `/templates/`
+asset map once at server start (`FrontendManager.template_asset_map`, which stats every
+asset) and serves only that frozen map, so media installed later is invisible until a
+restart. It goes to local disk, not Drive `py_deps`, because that same startup map
+stats all 1,090 media files, which is free locally and unmeasured on FUSE. The media is
+now ~1.4 GB of wheels across 8 packages (it grows), about 8 s of network at the speeds
+above. Set `TEMPLATE_MEDIA_AT_LAUNCH = False` to turn it off.
+
 The cache move is settled beyond argument by the same log: wheels came off PyPI at
 **159–194 MB/s**, against ~3.2 MB/s reading our own cache back over Drive FUSE. A
 "cache" on Drive was costing roughly fifty times what it saved.

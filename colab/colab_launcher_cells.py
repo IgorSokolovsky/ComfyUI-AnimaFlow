@@ -399,6 +399,130 @@ def install_comfy_requirements(force, log):
         with timed("pip: workflow-templates (stock fallback)", log):
             _run(base + [tmpl_line], log)
 
+# ---- Template media, fetched in the background at launch --------------------
+# The bootstrap skips the 659 MB of template media (SKIP_TEMPLATE_MEDIA, above),
+# which is what costs the templates browser its thumbnails. This puts them back
+# without putting the time back: the download starts when Launch is pressed and
+# runs in parallel with the Drive pre-warm, so on a cold start it is finished
+# long before ComfyUI needs it.
+#
+# Why AT launch and not AFTER it (asked for after, 2026-12-22): ComfyUI builds
+# its /templates/ asset map ONCE, at server start (FrontendManager.
+# template_asset_map, which stat()s all ~1,900 assets), and the route serves
+# only that frozen map. Media that lands after the server is up is invisible
+# until the next restart -- so "after launch" would mean thumbnails never, or a
+# restart every session.
+#
+# Why LOCAL and not Drive py_deps: that same startup map stat()s every asset, and
+# 1,090 of them are media. On local disk that is free; on Drive FUSE it is an
+# unmeasured cost on the one path this launcher exists to keep short. Local
+# also means it is re-downloaded per runtime: 8 packages, ~1.4 GB of wheels as of
+# 2026-12-22 (it was 659 MB installed / 7 packages on 2026-12-17 -- it grows), so
+# ~8 s of network at the measured 159-194 MB/s plus the unpack, all off the
+# critical path.
+#
+# Verified against the real packages (2026-12-22, templates 0.11.144): with core
+# + json only -- this launcher's state before this step -- 826 assets resolve and
+# exactly 1,090 do not, every one of them media; installing a media package with
+# --no-deps makes its own assets resolve through the same get_asset_path() lookup
+# ComfyUI uses, and nothing else changes.
+TEMPLATE_MEDIA_AT_LAUNCH = True
+# How long ComfyUI waits for an unfinished download before starting without it.
+# Only matters when the pre-warm didn't already cover the download (pre-warm off,
+# or a very slow PyPI). Past this, ComfyUI starts and the log says to Restart.
+TEMPLATE_MEDIA_WAIT_S = 120
+
+_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*\(?\s*==\s*([^\s);,]+)")
+
+def _templates_media_requirements(log):
+    """The media packages the installed templates meta-package pins, read from its
+    metadata -- so a ComfyUI bump carries the right versions automatically. None
+    when the metadata can't be read (the caller then just skips the step)."""
+    try:
+        import importlib, importlib.metadata as md
+        importlib.invalidate_caches()
+        reqs = md.distribution(_TEMPLATES_PKG).requires or []
+    except Exception as e:
+        log(f"   · template media: couldn't read {_TEMPLATES_PKG} metadata ({e})")
+        return None
+    # `;` lines are the `extra == ...` copies of pins already listed unconditionally.
+    pins = [r.strip() for r in reqs if ";" not in r and "-media-" in r.lower()]
+    return pins or None
+
+def _pin_satisfied(pin):
+    """True when `name==version` is installed at exactly that version. A pin this
+    can't parse counts as unsatisfied: installing something already there costs a
+    few seconds, while wrongly skipping it costs the thumbnails."""
+    m = _PIN_RE.match(pin)
+    if not m:
+        return False
+    try:
+        import importlib.metadata as md
+        return md.version(m.group(1)) == m.group(2)
+    except Exception:
+        return False
+
+def start_template_media_install(log):
+    """Kick off the download in a background thread and return a job handle, or
+    None when there is nothing to do. Never raises: a missing thumbnail is not
+    worth a failed launch.
+
+    The worker captures pip's output instead of streaming it: in Colab only the
+    main thread's log lines reach the browser, so it reports through the job dict
+    and finish_template_media_install() logs the result."""
+    if not TEMPLATE_MEDIA_AT_LAUNCH:
+        return None
+    pins = _templates_media_requirements(log)
+    if not pins:
+        return None
+    missing = [p for p in pins if not _pin_satisfied(p)]
+    if not missing:
+        log(f"✔ template media present ({len(pins)} package(s))")
+        return None
+    import threading
+    job = {"t0": time.monotonic(), "pins": missing, "rc": None, "tail": ""}
+    def _work():
+        try:
+            # --no-deps: these are data-only wheels pinned exactly; resolving would
+            # only re-walk the templates graph the bootstrap deliberately cut.
+            # errors="replace": a non-UTF-8 byte in pip's output must not be the
+            # reason the result goes missing.
+            r = subprocess.run(PIP + ["install", "--cache-dir", PIP_CACHE,
+                                      "--no-deps", "--disable-pip-version-check"] + missing,
+                               capture_output=True, text=True, errors="replace")
+            job["rc"], job["tail"] = r.returncode, (r.stdout + r.stderr)[-1500:]
+        except Exception as e:
+            job["rc"], job["tail"] = -1, f"{type(e).__name__}: {e}"
+    th = threading.Thread(target=_work, name="template-media", daemon=True)
+    job["thread"] = th
+    th.start()
+    log(f"▸ template media: fetching {len(missing)} package(s) in the background…")
+    return job
+
+def finish_template_media_install(job, log, wait_s=None):
+    """Called just before ComfyUI starts. Waits at most `wait_s` for the worker,
+    then reports. Returns True only when the media is installed and ComfyUI will
+    therefore serve the thumbnails this session."""
+    if job is None:
+        return False
+    wait_s = TEMPLATE_MEDIA_WAIT_S if wait_s is None else wait_s
+    th = job["thread"]
+    if th.is_alive():
+        log(f"   · waiting up to {wait_s}s for template media to finish…")
+        th.join(wait_s)
+    if th.is_alive():
+        log("   ⚠ template media still downloading — starting ComfyUI without it. "
+            "Thumbnails appear after the next Restart.")
+        return False
+    took = _fmt_dur(time.monotonic() - job["t0"])
+    if job["rc"] == 0:
+        log(f"✔ template media installed · {len(job['pins'])} package(s) · {took}")
+        return True
+    log(f"   ⚠ template media install failed (rc={job['rc']}, {took}) — thumbnails stay off")
+    for line in job["tail"].strip().splitlines()[-6:]:
+        log("     " + line)
+    return False
+
 # ---- shell helper: stream a command's output to a log callback --------------
 def _run(cmd, log, cwd=None, extra_env=None):
     # git/pip/wget block-buffer when their stdout is a pipe (not a TTY), so
@@ -1070,6 +1194,9 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
             log("✗ cannot start: :8188 is still in use.")
             set_status("error"); return
     set_status("starting")
+    # Started BEFORE the pre-warm so the two overlap: network + local disk for
+    # this, Drive FUSE for that. Collected just before ComfyUI starts, below.
+    media_job = start_template_media_install(log)
     if PREWARM_ENABLED and not _PREWARM_DONE.get("done"):
         # Once per runtime: a second Launch finds the cache already warm, and
         # re-reading gigabytes to prove it would be pure cost. `sync_packs` clears
@@ -1079,6 +1206,9 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
         with timed("pre-warm Drive cache", log):
             prewarm_drive(PREWARM_PATHS, log)
         _PREWARM_DONE["done"] = True
+    # Must land before ComfyUI starts: the server freezes its template asset map
+    # at startup, so anything installed after this point isn't served.
+    finish_template_media_install(media_job, log)
     # Cheap (one directory walk) and idempotent, so it runs on every launch rather
     # than only after a pack sync -- a session that skips Sync still gets the fix.
     apply_drive_link_patch(log)
