@@ -88,6 +88,7 @@ const SEARCH_URL = "/wtn/model_browser/search";
 const DOWNLOAD_START_URL = "/wtn/model_browser/download/start";
 const DOWNLOAD_PROGRESS_URL = "/wtn/model_browser/download/progress";
 const DOWNLOAD_CANCEL_URL = "/wtn/model_browser/download/cancel";
+const DOWNLOAD_RETRY_URL = "/wtn/model_browser/download/retry";
 const DOWNLOAD_JOBS_URL = "/wtn/model_browser/download/jobs";
 const DOWNLOAD_CLEAR_URL = "/wtn/model_browser/download/clear";
 const DOWNLOAD_CONCURRENCY_URL = "/wtn/model_browser/download/concurrency";
@@ -730,7 +731,7 @@ export async function fetchDestinations() {
  * Neither is required -- a caller with nothing to send (a legacy/garbage
  * result) simply omits them, and the route's own `payload.get(...)` already
  * treats an absent key as `None`. */
-export async function startDownload({ kind, subfolder = "", filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name, rootIndex } = {}) {
+export async function startDownload({ kind, subfolder = "", filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name, rootIndex, sha256 } = {}) {
   if (!kind || !filename || !downloadUrl) {
     return { reason: "invalid_destination", message: "Missing required download fields.", job_id: null };
   }
@@ -744,6 +745,11 @@ export async function startDownload({ kind, subfolder = "", filename, downloadUr
     }
     if (typeof name === "string" && name) {
       body.name = name;
+    }
+    // The file's expected SHA256 (optional): the server verifies it only on a
+    // RESUMED transfer, to catch a bad splice. Omitted when unknown.
+    if (typeof sha256 === "string" && sha256) {
+      body.sha256 = sha256;
     }
     // An index into `fetchDestinations`' server-built list for this kind --
     // never a path. Omitted when unset so an old backend sees the exact
@@ -1026,6 +1032,29 @@ export async function cancelDownload(jobId) {
     return j && typeof j === "object" ? j : { reason: "offline", message: "" };
   } catch (err) {
     return { reason: "offline", message: `Could not reach the cancel route (${err && err.message ? err.message : err}).` };
+  }
+}
+
+/** `POST /wtn/model_browser/download/retry` -- re-queues a FAILED or
+ * CANCELLED job (same job id). The server continues from the kept partial
+ * file when it can, and starts over by itself when it can't. Always resolves
+ * (never throws): `{reason: "started"|"queued"|"unknown_job"|"not_retryable"|
+ * "queue_full"|"already_queued"|"already_installed"|"offline", message,
+ * job_id}`. */
+export async function retryDownload(jobId) {
+  if (!jobId) {
+    return { reason: "unknown_job", message: "No job id.", job_id: null };
+  }
+  try {
+    const r = await fetch(DOWNLOAD_RETRY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: jobId }),
+    });
+    const j = await r.json();
+    return j && typeof j === "object" ? j : { reason: "offline", message: "", job_id: null };
+  } catch (err) {
+    return { reason: "offline", message: `Could not reach the retry route (${err && err.message ? err.message : err}).`, job_id: null };
   }
 }
 

@@ -3672,6 +3672,16 @@ await asyncTest("patchOrRenderOnce (list/panel guard): one render when nothing r
   assert.equal(fill.style.width, "40%");
 });
 
+test("resolveVersionView: carries the SELECTED version's own sha256 through (null when absent)", () => {
+  const r = makeMultiVersionResult();
+  r.versions[0].sha256 = "aa".repeat(32);
+  r.versions[1].sha256 = "bb".repeat(32);
+  assert.equal(resolveVersionView(r, 1).sha256, "aa".repeat(32));
+  assert.equal(resolveVersionView(r, r.versions[1].version_id).sha256, "bb".repeat(32));
+  delete r.versions[0].sha256;
+  assert.equal(resolveVersionView(r, 1).sha256, null);
+});
+
 console.log(`\n${count - failures}/${count} passed`);
 if (failures > 0) {
   process.exitCode = 1;

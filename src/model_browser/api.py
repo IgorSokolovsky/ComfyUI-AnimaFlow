@@ -90,6 +90,7 @@ resolve/write a path.
     POST /wtn/model_browser/download/start     {kind, subfolder, filename, download_url, size_kb?}
     GET  /wtn/model_browser/download/progress?job_id=...
     POST /wtn/model_browser/download/cancel    {job_id}
+    POST /wtn/model_browser/download/retry     {job_id}
     GET  /wtn/model_browser/download/jobs
     POST /wtn/model_browser/download/clear
     POST /wtn/model_browser/download/concurrency {n}
@@ -903,6 +904,7 @@ def _annotate_search_results(results: list, kind: object) -> list:
             version["file_name"] = version_primary_file.get("name") if version_primary_file else None
             version["download_url"] = version_primary_file.get("download_url") if version_primary_file else None
             version["size_kb"] = version_primary_file.get("size_kb") if version_primary_file else None
+            version["sha256"] = version_primary_file.get("sha256") if version_primary_file else None
             # `gated`/`installed` are two of the flags the CORRECTION's four
             # card states are built from (state 4 "gated"/state 1
             # "installed") -- first-class outcomes computed here, not
@@ -925,6 +927,7 @@ def _annotate_search_results(results: list, kind: object) -> list:
         result["file_name"] = primary_version.get("file_name") if primary_version else None
         result["download_url"] = primary_version.get("download_url") if primary_version else None
         result["size_kb"] = primary_version.get("size_kb") if primary_version else None
+        result["sha256"] = primary_version.get("sha256") if primary_version else None
         result["gated"] = primary_version.get("gated", False) if primary_version else False
         result["installed"] = primary_version.get("installed", False) if primary_version else False
         # 2026-07-30 "no info sidecar, no preview image" fix: flattened onto
@@ -1453,6 +1456,18 @@ def community_images_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _tokened_url(source_url: str) -> str:
+    """`source_url` with the CURRENT resolved API key (if any) appended as
+    `?token=`. Used at start AND at every retry (the user may have added a
+    key after a `key_required` failure) -- the tokened form lives only in the
+    manager's in-memory job record; it is never persisted or reported."""
+    resolved_key = keys.resolve_api_key()
+    if not resolved_key.api_key:
+        return source_url
+    separator = "&" if "?" in source_url else "?"
+    return f"{source_url}{separator}token={urllib.parse.quote(resolved_key.api_key)}"
+
+
 def download_start_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     """`POST /wtn/model_browser/download/start`'s body. Every input is
     re-validated server-side even though the frontend is only ever expected
@@ -1537,11 +1552,7 @@ def download_start_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(size_kb, (int, float)) and not isinstance(size_kb, bool) and size_kb * 1024 > max_bytes:
         return {"reason": "too_large", "message": f"This file exceeds the {max_bytes}-byte cap.", "job_id": None}
 
-    resolved_key = keys.resolve_api_key()
-    fetch_url = source_url
-    if resolved_key.api_key:
-        separator = "&" if "?" in fetch_url else "?"
-        fetch_url = f"{fetch_url}{separator}token={urllib.parse.quote(resolved_key.api_key)}"
+    fetch_url = _tokened_url(source_url)
 
     civitai_meta = payload.get("civitai_meta")
     preview_url = payload.get("preview_url")
@@ -1555,9 +1566,16 @@ def download_start_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(result_name, str) and result_name:
         job_meta["name"] = result_name
 
+    # Optional expected SHA256 of the file -- verified on RESUMED transfers
+    # only (`download.py`'s gate 3); anything but 64 hex digits is ignored.
+    sha256 = payload.get("sha256")
+    if not (isinstance(sha256, str) and len(sha256) == 64 and all(c in "0123456789abcdefABCDEF" for c in sha256)):
+        sha256 = None
+
     job_id = uuid.uuid4().hex
     start_result = _DOWNLOAD_MANAGER.start(
         job_id, fetch_url, dest_path, max_size_bytes=max_bytes, meta=job_meta,
+        url_factory=lambda: _tokened_url(source_url), sha256=sha256,
         civitai_meta=civitai_meta if isinstance(civitai_meta, dict) else None,
         preview_url=preview_url if isinstance(preview_url, str) and preview_url else None,
         civitai_enabled=bool(payload.get("civitai_enabled", True)),
@@ -1580,6 +1598,19 @@ def download_cancel_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     passthrough to `_DOWNLOAD_MANAGER.cancel`."""
     payload = payload or {}
     return _DOWNLOAD_MANAGER.cancel(payload.get("job_id"))
+
+
+def download_retry_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """`POST /wtn/model_browser/download/retry` `{job_id}` -- re-queues a
+    finished `error`/`cancelled` job (same `job_id`; it continues from its
+    kept `.part` when it can, else starts over). Result is `start`'s shape;
+    `unknown_job`/`not_retryable`/`queue_full`/`already_queued`/
+    `already_installed` come back with `job_id: null`."""
+    payload = payload or {}
+    job_id = payload.get("job_id")
+    if not isinstance(job_id, str) or not job_id:
+        return {"reason": "unknown_job", "message": "No such download job.", "job_id": None}
+    return _DOWNLOAD_MANAGER.retry(job_id)
 
 
 def download_jobs_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1843,6 +1874,15 @@ try:
         payload = await request.json()
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, functools.partial(download_cancel_impl, payload))
+        return web.json_response(result, status=200)
+
+    @routes.post("/wtn/model_browser/download/retry")
+    async def _route_download_retry(request):  # noqa: ANN001 - aiohttp handler signature
+        payload = await request.json()
+        # Offloaded like `/download/start`: a retry stats the destination and
+        # re-resolves the API key (file I/O) before re-queueing.
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, functools.partial(download_retry_impl, payload))
         return web.json_response(result, status=200)
 
     @routes.get("/wtn/model_browser/download/jobs")

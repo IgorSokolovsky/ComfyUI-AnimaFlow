@@ -2319,6 +2319,60 @@ Consequences, all deliberate:
   frontend's single `_activeDownload`. Both were written for exactly one job, and both
   would have cross-wired progress between concurrent downloads if left alone.
 
+### 9c. REVERSED — a failed download KEEPS its `.part`, and Retry resumes it (owner, 2026-12-22)
+
+§9 said *"clean up `.part` on failure or cancel"*, and every non-ok path did. The owner's
+report: a failed download said "try again" with no button to do so, never said *why* it
+failed, and starting over discarded gigabytes already transferred. Three changes, one
+contract:
+
+**1. Resume.** A *resumable* failure keeps `<dest>.part` and writes `<dest>.part.json`
+(`etag`, `last_modified`, `total`, `source`). Resumable = a mid-stream network failure
+(timeout, dropped/reset connection, unknown exception while reading), `incomplete`, or a
+transient HTTP status (408/425/429/5xx) while bytes are on disk. Everything else still
+deletes both files: `cancelled` (an explicit discard), `too_large`, `key_required`/HTML
+page, 401/403/404, `corrupt`, `write_error`, `invalid_url`.
+
+State machine of one transfer (`download._transfer`):
+
+- `.part` exists and its sidecar's `source` equals this download's source → send `Range:
+  bytes=N-` (N = `.part` size) and `If-Range` (strong ETag, else `Last-Modified`).
+  Otherwise (no sidecar, unreadable, other source) the stale `.part` is deleted first —
+  bytes of a different file are never stitched.
+- `206` starting at N (and the ETag, if both sides have one, unchanged) → append; progress
+  is absolute; the length gate uses the total from `Content-Range`.
+- `200` → the server ignored the range or `If-Range` said the file changed → truncate and
+  write from zero on **that same response**.
+- `416`, or a `206` that starts elsewhere / has an unparseable `Content-Range` → delete and
+  make **one** fresh request from zero.
+- After a *resumed* transfer, a failing integrity gate (overshoot, safetensors header, or
+  SHA256 when the job carries one) deletes the `.part` and starts over from zero **once**.
+  A fresh download failing a gate reports as before. `incomplete` after a resume is itself
+  resumable, not a gate failure.
+
+`source` is the URL with its `token` query parameter stripped. **The API key is never
+written to disk, to a log, or to a message** (exception text is passed through a
+`token=`/`api_key=` redactor). `dest_path` is still created only by the atomic rename of a
+complete, gate-passing file; a `.part`/`.part.json` is never counted as installed. Resume
+is keyed on destination + sidecar, not on the job record, so a fresh "↓ Download" of the
+same file (or one after a restart) resumes too.
+
+**2. Retry.** `DownloadManager.retry(job_id)` / `POST /download/retry {job_id}` re-queues
+the **same** job record (same id; the Downloads row updates in place) for any finished
+`error`/`cancelled` job. The URL is rebuilt through a stored factory with the *current* API
+key (a user may add one after a `key_required`). Refused: unknown id, a job that is not
+finished-failed, `queue_full`, `already_installed`, and `already_queued` while another
+queued/downloading job targets the same destination (two writers on one `.part` would
+corrupt it — `start` enforces the same).
+
+**3. Messages say why.** HTTP status + reason phrase, exception class + text, bytes
+got/expected, and "N kept — Retry continues from there" when a partial was kept. No message
+points at a "try again" button that does not exist.
+
+One incidental fix: a failed job's stored status is the *detailed* reason (`offline`,
+`incomplete`, ...), which `_FINISHED_STATUSES` never matched, so failed rows could be
+neither cleared nor pruned. "Finished" now means "not queued/downloading".
+
 ---
 
 ## 10. Tests

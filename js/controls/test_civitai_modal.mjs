@@ -3123,6 +3123,15 @@ function stubFetchForDownloads(state) {
       state.posts.push({ url: "cancel", body: JSON.parse(opts.body) });
       return jsonResponse({ reason: "cancelling", message: "" });
     }
+    if (u.includes("/download/retry")) {
+      const body = JSON.parse(opts.body);
+      state.posts.push({ url: "retry", body });
+      const reply = state.retryReply || { reason: "started", message: "", job_id: body.job_id };
+      if (reply.reason === "started" || reply.reason === "queued") {
+        state.jobs = state.jobs.map((j) => (j.job_id === body.job_id ? { ...j, status: "queued", message: "", bytes: 40 } : j));
+      }
+      return jsonResponse(reply);
+    }
     if (u.includes("/download/clear")) {
       state.posts.push({ url: "clear" });
       state.jobs = state.jobs.filter((j) => j.status === "queued" || j.status === "downloading");
@@ -3213,6 +3222,95 @@ await asyncTest("Downloads tab: Cancel POSTs that job's id; Clear finished POSTs
     assert.equal(findAll(handle.scrim, "wtn-cm-dl-row").length, 0);
     assert.match(allText(findAll(handle.scrim, "wtn-cm-gridwrap")[2]), /No downloads\./);
 
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+test("downloadJobRow: retryable is true for error and cancelled only, and the server's reason passes through untouched", () => {
+  const base = { job_id: "j", meta: { name: "M", kind: "loras" }, bytes: 0, total: null };
+  const reason = "Connection dropped at 2.1 GB of 6.4 GB (ConnectionResetError: [Errno 104] Connection reset by peer). 2.1 GB kept -- Retry continues from there.";
+  const flags = Object.fromEntries(
+    ["downloading", "queued", "ok", "error", "cancelled", "exploded"].map((st) => [st, downloadJobRow({ ...base, status: st, message: "" }).retryable]),
+  );
+  assert.deepEqual(flags, { downloading: false, queued: false, ok: false, error: true, cancelled: true, exploded: false });
+  assert.equal(downloadJobRow({ ...base, status: "error", message: reason }).message, reason, "full text, no truncation");
+  assert.equal(downloadJobRow({ ...base, status: "downloading", message: "stale" }).retryable, false);
+  assert.equal(downloadJobRow(null).retryable, false);
+});
+
+await asyncTest("Downloads tab: failed and cancelled rows get a Retry button (active/ok rows do not); the full failure reason is shown", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const reason = "Connection dropped at 2.1 GB of 6.4 GB (ConnectionResetError: [Errno 104] Connection reset by peer). 2.1 GB kept -- Retry continues from there.";
+  const state = {
+    jobs: [
+      { job_id: "a", status: "downloading", bytes: 25, total: 100, message: "", meta: { name: "Running", kind: "loras" }, created_at: 1 },
+      { job_id: "e", status: "error", bytes: 5, total: 100, message: reason, meta: { name: "Failed One", kind: "loras" }, created_at: 2, finished_at: 9 },
+      { job_id: "c", status: "cancelled", bytes: 0, total: null, message: "Download cancelled.", meta: { name: "Cancelled One", kind: "loras" }, created_at: 3, finished_at: 8 },
+      { job_id: "k", status: "ok", bytes: 100, total: 100, message: "", meta: { name: "Done One", kind: "loras" }, created_at: 4, finished_at: 7 },
+    ],
+  };
+  stubFetchForDownloads(state);
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: 30 });
+    await settle();
+    click(downloadsTabBtnOf(handle.scrim));
+    await settle();
+    const rowFor = (name) => findAll(handle.scrim, "wtn-cm-dl-row").find((r) => allText(r).includes(name));
+    assert.equal(findAll(rowFor("Running"), "wtn-cm-action-retry").length, 0);
+    assert.equal(findAll(rowFor("Done One"), "wtn-cm-action-retry").length, 0);
+    assert.equal(findAll(rowFor("Failed One"), "wtn-cm-action-retry").length, 1);
+    assert.equal(findAll(rowFor("Cancelled One"), "wtn-cm-action-retry").length, 1);
+    assert.ok(allText(rowFor("Failed One")).includes(reason), "the whole reason is rendered");
+
+    click(findAll(rowFor("Failed One"), "wtn-cm-action-retry")[0]);
+    await settle();
+    assert.deepEqual(state.posts.filter((p) => p.url === "retry"), [{ url: "retry", body: { job_id: "e" } }]);
+    // the row moved to the Queued group in place, with its message cleared and no Retry
+    const after = rowFor("Failed One");
+    assert.match(allText(after), /Queued/);
+    assert.ok(!allText(after).includes("Connection dropped"));
+    assert.equal(findAll(after, "wtn-cm-action-retry").length, 0);
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+await asyncTest("Downloads tab: a refused Retry says why on the row and keeps the button", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const state = {
+    jobs: [{ job_id: "e", status: "error", bytes: 5, total: 100, message: "Civitai returned 503 Service Unavailable.", meta: { name: "Failed One", kind: "loras" }, created_at: 2, finished_at: 9 }],
+    retryReply: { reason: "queue_full", message: "The download queue is full (100 waiting).", job_id: null },
+  };
+  stubFetchForDownloads(state);
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: 30 });
+    await settle();
+    click(downloadsTabBtnOf(handle.scrim));
+    await settle();
+    click(findAll(findAll(handle.scrim, "wtn-cm-dl-row")[0], "wtn-cm-action-retry")[0]);
+    await settle();
+    const row = findAll(handle.scrim, "wtn-cm-dl-row")[0];
+    assert.match(allText(row), /queue is full/);
+    assert.match(allText(row), /503 Service Unavailable/, "the original failure reason stays too");
+    assert.equal(findAll(row, "wtn-cm-action-retry").length, 1);
+    // a poll tick must not drop the notice
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.match(allText(findAll(handle.scrim, "wtn-cm-dl-row")[0]), /queue is full/);
     handle.close();
   } finally {
     restoreFetch();

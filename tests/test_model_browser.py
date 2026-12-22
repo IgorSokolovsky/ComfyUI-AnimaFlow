@@ -4927,7 +4927,10 @@ def test_stream_download_short_read_with_known_length_is_incomplete():
         assert result["reason"] == "incomplete"
         assert "500" in result["message"] and "1000" in result["message"]
         assert not os.path.isfile(dest)
-        assert not os.path.isfile(dest + ".part")
+        # §9c: an incomplete stream is RESUMABLE -- the bytes are kept (and
+        # the message says so), but `dest` itself is never created.
+        assert os.path.isfile(dest + ".part") and os.path.isfile(dest + ".part.json")
+        assert "Retry continues" in result["message"]
 
         restore = _install_fake_folder_paths(roots_by_folder={"loras": [loras_root]}, names_by_folder={"loras": []})
         try:
@@ -5246,7 +5249,9 @@ def test_stream_download_interrupted_mid_stream_leaves_nothing_the_presence_chec
         result = download.stream_download("https://civitai.com/x", dest, opener=opener, chunk_size=8)
         assert result["reason"] == "offline"
         assert not os.path.isfile(dest)
-        assert not os.path.isfile(dest + ".part")
+        # §9c: kept for resuming -- but never counted as installed (below).
+        assert os.path.isfile(dest + ".part")
+        assert "OSError" in result["message"] or "URLError" in result["message"] or "connection reset" in result["message"]
 
         restore = _install_fake_folder_paths(roots_by_folder={"loras": [loras_root]}, names_by_folder={"loras": []})
         try:
@@ -7131,7 +7136,8 @@ class _FakeDownloadManager:
         self._progress_result = progress_result or {"reason": "ok", "status": "downloading", "bytes": 0, "total": None, "message": ""}
         self._cancel_result = cancel_result or {"reason": "cancelling", "message": "Cancelling…"}
 
-    def start(self, job_id, url, dest_path, *, max_size_bytes, civitai_meta=None, preview_url=None, civitai_enabled=True, meta=None):
+    def start(self, job_id, url, dest_path, *, max_size_bytes, civitai_meta=None, preview_url=None, civitai_enabled=True, meta=None, **extra):
+        self.start_extra = getattr(self, "start_extra", []) + [extra]
         self.start_metas = getattr(self, "start_metas", []) + [meta]
         self.start_calls.append((job_id, url, dest_path, max_size_bytes))
         self.start_kwargs.append({"civitai_meta": civitai_meta, "preview_url": preview_url, "civitai_enabled": civitai_enabled})
@@ -7581,7 +7587,7 @@ def test_download_manager_queue_cap():
     manager.start("run", _u("run"), "/tmp/r.safetensors")
     gate.wait_started("run")
     for i in range(100):
-        assert manager.start(f"q{i}", _u(f"q{i}"), "/tmp/q.safetensors")["reason"] == "queued"
+        assert manager.start(f"q{i}", _u(f"q{i}"), f"/tmp/q{i}.safetensors")["reason"] == "queued"
     over = manager.start("over", _u("over"), "/tmp/o.safetensors")
     assert over["reason"] == "queue_full" and over["job_id"] is None
     assert manager.progress("over")["reason"] == "unknown_job"
@@ -7683,6 +7689,599 @@ def test_download_queue_routes_impls_delegate():
     finally:
         restore()
 
+
+
+# ---------------------------------------------------------------------------
+# §9c -- resume + retry + "say why" messages.
+# ---------------------------------------------------------------------------
+
+_RESUME_URL = "https://civitai.com/api/download/models/42"
+_RESUME_TOKEN_URL = _RESUME_URL + "?token=SECRETKEY123"
+
+
+class _RangeResponse(_FakeDownloadResponse):
+    def __init__(self, body, *, status=200, headers=None):
+        super().__init__(body, headers=headers)
+        self.status = status
+
+
+class _Recorder:
+    """A fake opener that records every request's headers and answers from a
+    scripted list of responses (or raises a scripted exception)."""
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.calls = []
+
+    def __call__(self, url, timeout, headers=None):
+        self.calls.append({"url": url, "headers": dict(headers or {})})
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+class _DropAfter:
+    """A response that delivers `body` then raises `exc` on the next read."""
+
+    def __init__(self, body, exc, headers=None, status=200):
+        self._body = body
+        self._exc = exc
+        self.headers = headers or {}
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        return False
+
+    def read(self, n=-1):
+        if self._body:
+            data, self._body = self._body[:n], self._body[n:]
+            return data
+        raise self._exc
+
+
+def _seed_part(dest, data, *, source=_RESUME_URL, etag='"abc"', last_modified=None, total=None):
+    part = dest + ".part"
+    with open(part, "wb") as fh:
+        fh.write(data)
+    with open(part + ".json", "w") as fh:
+        json.dump({"etag": etag, "last_modified": last_modified, "total": total, "source": source}, fh)
+
+
+def _safetensors_blob(extra=b""):
+    header_json = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
+    return struct.pack("<Q", len(header_json)) + header_json + extra
+
+
+def test_resume_dropped_connection_keeps_part_and_sidecar_without_the_token():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        opener = _Recorder(_DropAfter(
+            b"x" * 100, ConnectionResetError(104, "Connection reset by peer"),
+            headers={"Content-Length": "1000", "ETag": '"abc"', "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"},
+        ))
+        result = download.stream_download(_RESUME_TOKEN_URL, dest, opener=opener, chunk_size=64)
+        assert result["reason"] == "offline"
+        assert os.path.getsize(dest + ".part") == 100
+        assert not os.path.exists(dest)
+        meta = json.load(open(dest + ".part.json"))
+        assert meta == {
+            "etag": '"abc"', "last_modified": "Wed, 01 Jan 2025 00:00:00 GMT",
+            "total": 1000, "source": _RESUME_URL,
+        }
+        # SECURITY: the key is nowhere on disk or in the message.
+        for name in os.listdir(tmp):
+            assert "SECRETKEY123" not in open(os.path.join(tmp, name), "rb").read().decode("latin-1")
+        assert "SECRETKEY123" not in result["message"] and "token=" not in result["message"]
+        # the message names the cause, the progress and the kept bytes
+        assert "ConnectionResetError" in result["message"] and "Connection reset by peer" in result["message"]
+        assert "100 B of 1000 B" in result["message"] and "Retry continues" in result["message"]
+        assert "try again" not in result["message"].lower()
+
+
+def test_resume_timeout_keeps_part_and_says_how_long():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        opener = _Recorder(_DropAfter(b"y" * 10, socket.timeout("timed out"), headers={"Content-Length": "50"}))
+        result = download.stream_download(_RESUME_URL, dest, opener=opener, chunk_size=8, timeout=30.0)
+        assert result["reason"] == "offline" and result["offline_reason"] == "timeout"
+        assert "Timed out after 30 s" in result["message"] and "Retry continues" in result["message"]
+        assert os.path.isfile(dest + ".part") and os.path.isfile(dest + ".part.json")
+
+
+def test_resume_non_resumable_reasons_delete_part_and_sidecar():
+    def run(opener_factory, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "a.bin")
+            result = download.stream_download(_RESUME_URL, dest, opener=opener_factory(), chunk_size=4, **kw)
+            assert not os.path.exists(dest + ".part"), result
+            assert not os.path.exists(dest + ".part.json"), result
+            assert not os.path.exists(dest)
+            return result
+
+    # too_large
+    r = run(lambda: _Recorder(_RangeResponse(b"z" * 64, headers={"Content-Length": "64"})), max_size_bytes=16)
+    assert r["reason"] == "too_large"
+    # cancelled
+    r = run(lambda: _Recorder(_RangeResponse(b"z" * 64, headers={"Content-Length": "64"})), should_cancel=lambda: True)
+    assert r["reason"] == "cancelled"
+    # 404 / 403 (unconfirmed)
+    for code, offline in ((404, "notfound"), (403, "forbidden")):
+        r = run(lambda code=code: _Recorder(urllib.error.HTTPError(_RESUME_URL, code, "x", email.message.Message(), io.BytesIO(b""))))
+        assert r["offline_reason"] == offline
+    # html login page (key_required)
+    r = run(lambda: _Recorder(_RangeResponse(b"<html>", headers={"Content-Type": "text/html"})))
+    assert r["reason"] == "key_required"
+    # corrupt (fresh, safetensors dest)
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "bad.safetensors")
+        r = download.stream_download(_RESUME_URL, dest, opener=_Recorder(_RangeResponse(b"<html>nope</html>", headers={"Content-Length": "17"})))
+        assert r["reason"] == "corrupt" and not os.path.exists(dest + ".part") and not os.path.exists(dest + ".part.json")
+    # write_error
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+
+        class _Boom(_RangeResponse):
+            pass
+        os.makedirs(dest + ".part")  # a DIRECTORY where the .part file should go -> open() fails
+        r = download.stream_download(_RESUME_URL, dest, opener=_Recorder(_Boom(b"abc", headers={"Content-Length": "3"})))
+        assert r["reason"] == "write_error"
+    # invalid_url
+    with tempfile.TemporaryDirectory() as tmp:
+        r = download.stream_download("http://civitai.com/x", os.path.join(tmp, "a.bin"), opener=_Recorder())
+        assert r["offline_reason"] == "invalid_url"
+
+
+def test_resume_transient_http_error_on_a_resume_keeps_the_part_but_404_deletes_it():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        _seed_part(dest, b"a" * 40, total=100)
+        err = urllib.error.HTTPError(_RESUME_URL, 503, "Service Unavailable", email.message.Message(), io.BytesIO(b""))
+        r = download.stream_download(_RESUME_URL, dest, opener=_Recorder(err))
+        assert "503 Service Unavailable" in r["message"] and "Retry continues" in r["message"]
+        assert os.path.getsize(dest + ".part") == 40
+        err = urllib.error.HTTPError(_RESUME_URL, 404, "Not Found", email.message.Message(), io.BytesIO(b""))
+        r = download.stream_download(_RESUME_URL, dest, opener=_Recorder(err))
+        assert "404 Not Found" in r["message"]
+        assert not os.path.exists(dest + ".part") and not os.path.exists(dest + ".part.json")
+
+
+def test_resume_sends_range_and_if_range_and_206_appends_with_absolute_progress():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        first = b"A" * 40
+        rest = b"B" * 60
+        _seed_part(dest, first, etag='"abc"', total=100)
+        opener = _Recorder(_RangeResponse(rest, status=206, headers={"Content-Range": "bytes 40-99/100", "Content-Length": "60", "ETag": '"abc"'}))
+        progress = []
+        r = download.stream_download(
+            _RESUME_TOKEN_URL, dest, opener=opener, chunk_size=25,
+            progress_cb=lambda w, t: progress.append((w, t)),
+        )
+        assert r["reason"] == "ok" and r["bytes_written"] == 100
+        assert opener.calls[0]["headers"] == {"Range": "bytes=40-", "If-Range": '"abc"'}
+        assert open(dest, "rb").read() == first + rest
+        assert not os.path.exists(dest + ".part") and not os.path.exists(dest + ".part.json")
+        assert progress[0] == (40, 100)  # the bar continues from N, not 0
+        assert progress[-1] == (100, 100) and all(w >= 40 for w, _ in progress)
+
+
+def test_resume_uses_last_modified_when_there_is_no_strong_etag():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        _seed_part(dest, b"A" * 10, etag='W/"weak"', last_modified="Wed, 01 Jan 2025 00:00:00 GMT", total=20)
+        opener = _Recorder(_RangeResponse(b"B" * 10, status=206, headers={"Content-Range": "bytes 10-19/20"}))
+        r = download.stream_download(_RESUME_URL, dest, opener=opener)
+        assert r["reason"] == "ok"
+        assert opener.calls[0]["headers"]["If-Range"] == "Wed, 01 Jan 2025 00:00:00 GMT"
+
+
+def test_resume_200_truncates_and_restarts_on_the_same_response():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        _seed_part(dest, b"OLD" * 10, total=100)
+        fresh = b"N" * 50
+        opener = _Recorder(_RangeResponse(fresh, status=200, headers={"Content-Length": "50"}))
+        progress = []
+        r = download.stream_download(_RESUME_URL, dest, opener=opener, progress_cb=lambda w, t: progress.append(w))
+        assert r["reason"] == "ok" and len(opener.calls) == 1  # no extra request
+        assert open(dest, "rb").read() == fresh
+        assert progress[-1] == 50 and progress[0] <= 50
+
+
+def test_resume_416_restarts_from_zero_with_one_new_request():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        _seed_part(dest, b"OLD" * 10)
+        e416 = urllib.error.HTTPError(_RESUME_URL, 416, "Range Not Satisfiable", email.message.Message(), io.BytesIO(b""))
+        opener = _Recorder(e416, _RangeResponse(b"N" * 7, headers={"Content-Length": "7"}))
+        r = download.stream_download(_RESUME_URL, dest, opener=opener)
+        assert r["reason"] == "ok" and r["restarted"] is True
+        assert len(opener.calls) == 2 and "Range" in opener.calls[0]["headers"] and opener.calls[1]["headers"] == {}
+        assert open(dest, "rb").read() == b"N" * 7
+
+
+def test_resume_mismatched_or_unparseable_content_range_restarts():
+    for content_range in ("bytes 10-99/100", "garbage"):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "a.bin")
+            _seed_part(dest, b"A" * 40, total=100)
+            opener = _Recorder(
+                _RangeResponse(b"X" * 90, status=206, headers={"Content-Range": content_range}),
+                _RangeResponse(b"N" * 100, headers={"Content-Length": "100"}),
+            )
+            r = download.stream_download(_RESUME_URL, dest, opener=opener)
+            assert r["reason"] == "ok" and r["restarted"] is True and len(opener.calls) == 2
+            assert open(dest, "rb").read() == b"N" * 100
+
+
+def test_resume_missing_or_mismatched_sidecar_discards_the_stale_part():
+    for setup in ("missing", "mismatch", "unreadable"):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "a.bin")
+            if setup == "missing":
+                with open(dest + ".part", "wb") as fh:
+                    fh.write(b"STALE" * 10)
+            elif setup == "mismatch":
+                _seed_part(dest, b"STALE" * 10, source="https://civitai.com/api/download/models/999")
+            else:
+                _seed_part(dest, b"STALE" * 10)
+                with open(dest + ".part.json", "w") as fh:
+                    fh.write("{not json")
+            opener = _Recorder(_RangeResponse(b"N" * 9, headers={"Content-Length": "9"}))
+            r = download.stream_download(_RESUME_URL, dest, opener=opener)
+            assert r["reason"] == "ok", setup
+            assert opener.calls[0]["headers"] == {}, setup  # no Range: nothing stitched
+            assert open(dest, "rb").read() == b"N" * 9, setup
+
+
+def test_resume_a_plain_new_download_also_resumes_from_a_matching_part():
+    # Keyed on destination + sidecar, not on any job record.
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        _seed_part(dest, b"A" * 5, source=_RESUME_URL)
+        opener = _Recorder(_RangeResponse(b"B" * 5, status=206, headers={"Content-Range": "bytes 5-9/10"}))
+        # a DIFFERENT token (key rotated) still matches: source has no token
+        r = download.stream_download(_RESUME_URL + "?token=OTHERKEY", dest, opener=opener)
+        assert r["reason"] == "ok" and open(dest, "rb").read() == b"A" * 5 + b"B" * 5
+
+
+def test_resume_incomplete_resumed_transfer_keeps_the_part_again():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        _seed_part(dest, b"A" * 40, total=100)
+        opener = _Recorder(_RangeResponse(b"B" * 20, status=206, headers={"Content-Range": "bytes 40-99/100"}))
+        r = download.stream_download(_RESUME_URL, dest, opener=opener)
+        assert r["reason"] == "incomplete" and "Retry continues" in r["message"]
+        assert os.path.getsize(dest + ".part") == 60
+
+
+def test_resume_resumed_corrupt_file_restarts_once_and_only_once():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.safetensors")
+        # a "resumed" file whose bytes are not a safetensors header
+        _seed_part(dest, b"<html>", total=20)
+        good = _safetensors_blob()
+        opener = _Recorder(
+            _RangeResponse(b"x" * 14, status=206, headers={"Content-Range": "bytes 6-19/20"}),
+            _RangeResponse(good, headers={"Content-Length": str(len(good))}),
+        )
+        r = download.stream_download(_RESUME_URL, dest, opener=opener)
+        assert r["reason"] == "ok" and r["restarted"] is True and len(opener.calls) == 2
+        assert open(dest, "rb").read() == good
+
+    # ...and if the fresh restart is ALSO bad, it reports (no third request).
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.safetensors")
+        _seed_part(dest, b"<html>", total=20)
+        opener = _Recorder(
+            _RangeResponse(b"x" * 14, status=206, headers={"Content-Range": "bytes 6-19/20"}),
+            _RangeResponse(b"still-bad-bytes", headers={"Content-Length": "15"}),
+        )
+        r = download.stream_download(_RESUME_URL, dest, opener=opener)
+        assert r["reason"] == "corrupt" and len(opener.calls) == 2
+        assert not os.path.exists(dest) and not os.path.exists(dest + ".part") and not os.path.exists(dest + ".part.json")
+
+
+def test_resume_sha256_mismatch_on_a_resumed_file_restarts_once():
+    import hashlib
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        _seed_part(dest, b"A" * 5, total=10)
+        want = hashlib.sha256(b"GOODGOOD!!").hexdigest()
+        opener = _Recorder(
+            _RangeResponse(b"B" * 5, status=206, headers={"Content-Range": "bytes 5-9/10"}),
+            _RangeResponse(b"GOODGOOD!!", headers={"Content-Length": "10"}),
+        )
+        r = download.stream_download(_RESUME_URL, dest, opener=opener, expected_sha256=want.upper())
+        assert r["reason"] == "ok" and r["restarted"] is True
+        assert open(dest, "rb").read() == b"GOODGOOD!!"
+        # a matching digest on a resumed file passes without a restart
+        _seed_part(dest + "2", b"GOODG", total=10)
+        opener = _Recorder(_RangeResponse(b"OOD!!", status=206, headers={"Content-Range": "bytes 5-9/10"}))
+        r = download.stream_download(_RESUME_URL, dest + "2", opener=opener, expected_sha256=want)
+        assert r["reason"] == "ok" and "restarted" not in r
+        # a fresh (non-resumed) download is NOT hashed: a wrong digest is ignored
+        r = download.stream_download(_RESUME_URL, dest + "3", opener=_Recorder(_RangeResponse(b"zzz", headers={"Content-Length": "3"})), expected_sha256=want)
+        assert r["reason"] == "ok"
+
+
+def test_resume_redirect_preserves_range_and_if_range():
+    handler = download._SafeRedirectHandler()
+    req = urllib.request.Request(
+        "https://civitai.com/api/download/models/1",
+        headers={"User-Agent": "ua", "Range": "bytes=40-", "If-Range": '"abc"'},
+    )
+    new_req = handler.redirect_request(req, None, 307, "Temporary Redirect", {}, "https://civitai.com/cdn-redirect?sig=1")
+    assert new_req is not None
+    headers = {k.lower(): v for k, v in new_req.header_items()}
+    assert headers["range"] == "bytes=40-" and headers["if-range"] == '"abc"'
+
+
+def test_resume_default_opener_puts_range_headers_on_the_request():
+    seen = {}
+
+    class _FakeOpenerDirector:
+        def open(self, request, timeout=None):
+            seen["headers"] = {k.lower(): v for k, v in request.header_items()}
+            return "resp"
+
+    original = urllib.request.build_opener
+    urllib.request.build_opener = lambda *a, **k: _FakeOpenerDirector()
+    try:
+        assert download._default_download_opener(_RESUME_URL, 5, {"Range": "bytes=9-", "If-Range": "x"}) == "resp"
+    finally:
+        urllib.request.build_opener = original
+    assert seen["headers"]["range"] == "bytes=9-" and seen["headers"]["if-range"] == "x"
+    assert "user-agent" in seen["headers"]
+
+
+def test_resume_messages_say_why_and_never_leak_the_token():
+    cases = [
+        (urllib.error.HTTPError(_RESUME_TOKEN_URL, 503, "Service Unavailable", email.message.Message(), io.BytesIO(b"")), "503 Service Unavailable"),
+        (urllib.error.HTTPError(_RESUME_TOKEN_URL, 500, "Internal Server Error", email.message.Message(), io.BytesIO(b"")), "500 Internal Server Error"),
+        (urllib.error.HTTPError(_RESUME_TOKEN_URL, 429, "Too Many Requests", email.message.Message(), io.BytesIO(b"")), "429 Too Many Requests"),
+        (urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")), "ConnectionRefusedError"),
+        (RuntimeError(f"bad thing at {_RESUME_TOKEN_URL}"), "RuntimeError"),
+    ]
+    for exc, needle in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            r = download.stream_download(_RESUME_TOKEN_URL, os.path.join(tmp, "a.bin"), opener=_Recorder(exc))
+            assert needle in r["message"], (needle, r["message"])
+            assert "token=" not in r["message"] and "SECRETKEY123" not in r["message"], r["message"]
+            assert "try again" not in r["message"].lower()
+
+
+def test_resume_dropped_message_is_not_misreported_as_a_write_error():
+    # `ConnectionResetError` is an OSError; a READ failure must not be filed
+    # under write_error (it used to be).
+    with tempfile.TemporaryDirectory() as tmp:
+        opener = _Recorder(_DropAfter(b"q" * 8, ConnectionResetError(104, "reset"), headers={"Content-Length": "99"}))
+        r = download.stream_download(_RESUME_URL, os.path.join(tmp, "a.bin"), opener=opener, chunk_size=4)
+        assert r["reason"] == "offline"
+
+
+def test_resume_never_counts_a_part_as_installed():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.join(tmp, "loras")
+        os.makedirs(root)
+        _seed_part(os.path.join(root, "x.safetensors"), b"abc")
+        restore = _install_fake_folder_paths(roots_by_folder={"loras": [root]}, names_by_folder={"loras": []})
+        try:
+            assert download.destination_exists("loras", "", "x.safetensors") is False
+            assert download.installed_path("loras", "", "x.safetensors") is None
+        finally:
+            restore()
+
+
+def _wait_finished(manager, job_id, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if manager.progress(job_id).get("status") not in ("queued", "downloading"):
+            return manager.progress(job_id)
+        time.sleep(0.002)
+    raise AssertionError("never finished")
+
+
+def test_retry_requeues_the_same_job_and_resets_state():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        outcomes = [
+            {"reason": "offline", "message": "Connection dropped", "bytes_written": 40},
+            {"reason": "ok", "message": "", "bytes_written": 100},
+        ]
+        urls = []
+
+        def fake(url, dest_path, *, max_size_bytes, timeout, progress_cb, should_cancel):
+            urls.append(url)
+            return outcomes.pop(0)
+
+        manager = download.DownloadManager(stream_fn=fake)
+        manager.start("j1", "https://civitai.com/x?token=OLD", dest, url_factory=lambda: "https://civitai.com/x?token=NEW")
+        st = _wait_finished(manager, "j1")
+        assert st["status"] == "offline"
+        assert manager.jobs()["jobs"][0]["status"] == "error"
+        with open(dest + ".part", "wb") as fh:
+            fh.write(b"p" * 40)
+        res = manager.retry("j1")
+        assert res["reason"] in ("started", "queued") and res["job_id"] == "j1" and res["message"] == ""
+        st = _wait_finished(manager, "j1")
+        assert st["status"] == "ok"
+        assert urls == ["https://civitai.com/x?token=OLD", "https://civitai.com/x?token=NEW"]  # rebuilt with the CURRENT key
+        assert len(manager.jobs()["jobs"]) == 1
+
+
+def test_retry_resets_bytes_to_the_part_size_message_cleared_and_hides_the_token():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        gate = threading.Event()
+        calls = []
+
+        def fake(url, dest_path, *, max_size_bytes, timeout, progress_cb, should_cancel):
+            calls.append(url)
+            if len(calls) == 1:
+                return {"reason": "offline", "message": "Boom", "bytes_written": 40}
+            gate.wait(5)
+            return {"reason": "ok", "message": "", "bytes_written": 100}
+
+        manager = download.DownloadManager(stream_fn=fake)
+        manager.start("j1", "https://civitai.com/x?token=SECRETKEY123", dest)
+        _wait_finished(manager, "j1")
+        with open(dest + ".part", "wb") as fh:
+            fh.write(b"p" * 40)
+        manager.retry("j1")
+        job = manager.jobs()["jobs"][0]
+        assert job["message"] == "" and job["bytes"] == 40 and job["status"] in ("queued", "downloading")
+        assert "SECRETKEY123" not in json.dumps(manager.jobs()) and "SECRETKEY123" not in json.dumps(manager.progress("j1"))
+        gate.set()
+        _wait_finished(manager, "j1")
+
+
+def test_retry_cancelled_job_gets_a_fresh_cancel_event():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("run", _u("run"), "/tmp/af-retry-run.safetensors")
+    gate.wait_started("run")
+    manager.start("c", _u("c"), "/tmp/af-retry-c.safetensors")
+    manager.cancel("c")
+    assert manager.progress("c")["status"] == "cancelled"
+    res = manager.retry("c")
+    assert res["reason"] == "queued"  # concurrency 1: waits behind "run"
+    assert manager.progress("c")["status"] == "queued"
+    gate.release("run")
+    gate.wait_started("c")
+    gate.release("c")
+    _wait_status(manager, "c", "ok")  # a still-set old cancel event would have cancelled it
+
+
+def test_retry_is_refused_for_unknown_active_and_ok_jobs():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    assert manager.retry("nope")["reason"] == "unknown_job"
+    assert manager.retry(None)["reason"] == "unknown_job"
+    manager.start("a", _u("a"), "/tmp/af-retry-a.safetensors")
+    gate.wait_started("a")
+    res = manager.retry("a")
+    assert res["reason"] == "not_retryable" and res["job_id"] is None
+    manager.start("b", _u("b"), "/tmp/af-retry-b.safetensors")
+    assert manager.retry("b")["reason"] == "not_retryable"  # queued
+    gate.release("a")
+    _wait_status(manager, "a", "ok")
+    assert manager.retry("a")["reason"] == "not_retryable"  # ok
+    gate.wait_started("b")
+    gate.release("b")
+    _wait_status(manager, "b", "ok")
+
+
+def test_retry_respects_the_queue_cap():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    manager.start("run", _u("run"), "/tmp/af-cap-run.safetensors")
+    gate.wait_started("run")
+    manager.start("dead", _u("dead"), "/tmp/af-cap-dead.safetensors")
+    manager.cancel("dead")
+    for i in range(download.MAX_PENDING):
+        assert manager.start(f"q{i}", _u(f"q{i}"), f"/tmp/af-cap-q{i}.safetensors")["reason"] == "queued"
+    res = manager.retry("dead")
+    assert res["reason"] == "queue_full" and res["job_id"] is None
+    assert manager.progress("dead")["status"] == "cancelled"  # untouched
+    for i in range(download.MAX_PENDING):
+        manager.cancel(f"q{i}")
+    gate.release("run")
+    _wait_status(manager, "run", "ok")
+
+
+def test_retry_and_start_refuse_a_second_writer_on_the_same_destination():
+    gate = _Gate()
+    manager = download.DownloadManager(stream_fn=gate.stream)
+    same = "/tmp/af-same-dest.safetensors"
+    assert manager.start("a", _u("a"), same)["reason"] == "started"
+    gate.wait_started("a")
+    res = manager.start("b", _u("b"), same)
+    assert res["reason"] == "already_queued" and res["job_id"] is None
+    assert manager.progress("b")["reason"] == "unknown_job"
+    # a failed job on the same dest cannot be retried while another is active
+    manager.cancel("a")
+    _wait_status(manager, "a", "cancelled")
+    assert manager.start("c", _u("c"), same)["reason"] == "started"
+    gate.wait_started("c")
+    assert manager.retry("a")["reason"] == "already_queued"
+    gate.release("c")
+    _wait_status(manager, "c", "ok")
+
+
+def test_retry_refuses_when_the_file_is_now_installed():
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "a.bin")
+        manager = download.DownloadManager(stream_fn=lambda *a, **k: {"reason": "offline", "message": "x", "bytes_written": 0})
+        manager.start("j", _u("j"), dest)
+        _wait_finished(manager, "j")
+        with open(dest, "wb") as fh:
+            fh.write(b"done")
+        assert manager.retry("j")["reason"] == "already_installed"
+
+
+def test_failed_jobs_are_cleared_and_pruned_like_other_finished_jobs():
+    manager = download.DownloadManager(stream_fn=lambda *a, **k: {"reason": "offline", "message": "x", "bytes_written": 0})
+    manager.start("j", _u("j"), "/tmp/af-clear-j.safetensors")
+    _wait_finished(manager, "j")
+    assert manager.clear_finished() == {"cleared": 1}
+
+
+def test_manager_passes_expected_sha256_only_when_the_job_has_one():
+    seen = []
+
+    def fake(url, dest_path, *, max_size_bytes, timeout, progress_cb, should_cancel, expected_sha256=None):
+        seen.append(expected_sha256)
+        return {"reason": "ok", "message": "", "bytes_written": 0}
+
+    manager = download.DownloadManager(stream_fn=fake)
+    manager.start("a", _u("a"), "/tmp/af-sha-a.safetensors", sha256="ab" * 32)
+    _wait_finished(manager, "a")
+    manager.start("b", _u("b"), "/tmp/af-sha-b.safetensors")
+    _wait_finished(manager, "b")
+    assert seen == ["ab" * 32, None]
+
+
+def test_download_retry_impl_delegates_validates_and_rebuilds_the_url_with_the_current_key():
+    fake, restore = _install_fake_download_manager()
+    fake.retry = lambda job_id: {"reason": "started", "message": "", "job_id": job_id}
+    try:
+        assert mb_api.download_retry_impl({"job_id": "abc"}) == {"reason": "started", "message": "", "job_id": "abc"}
+        for bad in ({}, {"job_id": ""}, {"job_id": 5}, None):
+            assert mb_api.download_retry_impl(bad)["reason"] == "unknown_job"
+    finally:
+        restore()
+    original = mb_api.keys.resolve_api_key
+    try:
+        mb_api.keys.resolve_api_key = lambda: types.SimpleNamespace(api_key="NEWKEY")
+        assert mb_api._tokened_url("https://civitai.com/api/download/models/1?type=Model") == "https://civitai.com/api/download/models/1?type=Model&token=NEWKEY"
+        mb_api.keys.resolve_api_key = lambda: types.SimpleNamespace(api_key=None)
+        assert mb_api._tokened_url("https://civitai.com/api/download/models/1") == "https://civitai.com/api/download/models/1"
+    finally:
+        mb_api.keys.resolve_api_key = original
+
+
+def test_download_start_impl_passes_url_factory_and_a_valid_sha256_only():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.join(tmp, "loras")
+        os.makedirs(root)
+        restore_fp = _install_fake_folder_paths(roots_by_folder={"loras": [root]}, names_by_folder={"loras": []})
+        fake, restore = _install_fake_download_manager()
+        try:
+            for given, expect in (("AB" * 32, "AB" * 32), ("nothex", None), (None, None)):
+                payload = {"kind": "loras", "filename": "m.safetensors", "download_url": "https://civitai.com/api/download/models/1"}
+                if given is not None:
+                    payload["sha256"] = given
+                mb_api.download_start_impl(payload)
+                extra = fake.start_extra[-1]
+                assert extra["sha256"] == expect and callable(extra["url_factory"])
+        finally:
+            restore()
+            restore_fp()
 
 
 ALL_TESTS = [
@@ -8094,6 +8693,36 @@ ALL_TESTS = [
     test_download_start_impl_defaults_civitai_enabled_true_and_tolerates_a_non_dict_meta,
     test_download_start_impl_propagates_queue_full_from_the_manager,
     test_download_progress_impl_and_cancel_impl_delegate_to_the_manager,
+    test_resume_dropped_connection_keeps_part_and_sidecar_without_the_token,
+    test_resume_timeout_keeps_part_and_says_how_long,
+    test_resume_non_resumable_reasons_delete_part_and_sidecar,
+    test_resume_transient_http_error_on_a_resume_keeps_the_part_but_404_deletes_it,
+    test_resume_sends_range_and_if_range_and_206_appends_with_absolute_progress,
+    test_resume_uses_last_modified_when_there_is_no_strong_etag,
+    test_resume_200_truncates_and_restarts_on_the_same_response,
+    test_resume_416_restarts_from_zero_with_one_new_request,
+    test_resume_mismatched_or_unparseable_content_range_restarts,
+    test_resume_missing_or_mismatched_sidecar_discards_the_stale_part,
+    test_resume_a_plain_new_download_also_resumes_from_a_matching_part,
+    test_resume_incomplete_resumed_transfer_keeps_the_part_again,
+    test_resume_resumed_corrupt_file_restarts_once_and_only_once,
+    test_resume_sha256_mismatch_on_a_resumed_file_restarts_once,
+    test_resume_redirect_preserves_range_and_if_range,
+    test_resume_default_opener_puts_range_headers_on_the_request,
+    test_resume_messages_say_why_and_never_leak_the_token,
+    test_resume_dropped_message_is_not_misreported_as_a_write_error,
+    test_resume_never_counts_a_part_as_installed,
+    test_retry_requeues_the_same_job_and_resets_state,
+    test_retry_resets_bytes_to_the_part_size_message_cleared_and_hides_the_token,
+    test_retry_cancelled_job_gets_a_fresh_cancel_event,
+    test_retry_is_refused_for_unknown_active_and_ok_jobs,
+    test_retry_respects_the_queue_cap,
+    test_retry_and_start_refuse_a_second_writer_on_the_same_destination,
+    test_retry_refuses_when_the_file_is_now_installed,
+    test_failed_jobs_are_cleared_and_pruned_like_other_finished_jobs,
+    test_manager_passes_expected_sha256_only_when_the_job_has_one,
+    test_download_retry_impl_delegates_validates_and_rebuilds_the_url_with_the_current_key,
+    test_download_start_impl_passes_url_factory_and_a_valid_sha256_only,
 ]
 
 

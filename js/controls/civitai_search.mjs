@@ -726,6 +726,7 @@ export function resolveVersionView(result, selectedVersionId) {
     ...result,
     file_name: version.file_name != null ? version.file_name : null,
     download_url: version.download_url != null ? version.download_url : null,
+    sha256: typeof version.sha256 === "string" && version.sha256 ? version.sha256 : null,
     size_kb: version.size_kb != null ? version.size_kb : null,
     gated: !!version.gated,
     installed: !!version.installed,
@@ -1347,11 +1348,11 @@ async function _pollLoop(jobId, pollIntervalMs) {
  * own doc comment. `name` is the result's display name, which the server
  * echoes back as the job's `meta` for the Downloads tab.
  */
-export async function startDownloadJob({ kind, subfolder = "", filename, downloadUrl, sizeKb, key, civitaiMeta, previewUrl, name, rootIndex }, pollIntervalMs = 800) {
+export async function startDownloadJob({ kind, subfolder = "", filename, downloadUrl, sizeKb, key, civitaiMeta, previewUrl, name, rootIndex, sha256 }, pollIntervalMs = 800) {
   if (key && getDownloadStateForKey(key)) {
     return { reason: "already_queued", message: "This file is already downloading or queued.", job_id: null };
   }
-  const resp = await startDownload({ kind, subfolder, filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name, rootIndex });
+  const resp = await startDownload({ kind, subfolder, filename, downloadUrl, sizeKb, civitaiMeta, previewUrl, name, rootIndex, sha256 });
   if (downloadWasAccepted(resp) && resp.job_id) {
     const job = {
       kind, jobId: resp.job_id, key, filename, name: name || "",
@@ -2022,7 +2023,7 @@ export function openCivitaiSearch({
         };
         const resp = await startDownloadJob({
           kind, subfolder, filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb, key: rKey, name: view.name,
-          civitaiMeta, previewUrl,
+          civitaiMeta, previewUrl, sha256: view.sha256,
         }, pollIntervalMs);
         if (!downloadWasAccepted(resp)) {
           cardMessages.set(rKey, downloadStartMessage(resp));
@@ -2644,6 +2645,7 @@ export function openModelDetailPanel({
       const resp = await startDownloadJob({
         kind, subfolder, filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
         key: rKey, name: view.name, civitaiMeta, previewUrl: previewCandidates.length > 0 ? previewCandidates[0] : null,
+        sha256: view.sha256,
       }, pollIntervalMs);
       if (!downloadWasAccepted(resp)) {
         actionMessage = downloadStartMessage(resp);

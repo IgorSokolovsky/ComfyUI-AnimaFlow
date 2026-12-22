@@ -171,6 +171,7 @@ import {
   lookupInfo,
   listDownloadJobs,
   cancelDownload,
+  retryDownload,
   clearFinishedDownloads,
   setDownloadConcurrency,
   fetchDestinations,
@@ -622,6 +623,9 @@ export function downloadJobRow(job) {
     statusLabel: known ? DOWNLOAD_STATUS_LABELS[status] : (rawStatus ? `Unknown (${rawStatus})` : "Unknown"),
     active,
     cancellable: active,
+    // A FAILED or CANCELLED row can be re-queued (`POST /download/retry`) --
+    // the server continues from the kept partial file, or starts over.
+    retryable: status === "error" || status === "cancelled",
     pct,
     progressText,
     message,
@@ -966,7 +970,8 @@ ${THUMB_SKELETON_CSS}
 .wtn-cm-dl-status-error { color: var(--wtn-bad, ${TOKENS.bad}); }
 .wtn-cm-dl-status-queued { color: var(--wtn-warn, ${TOKENS.warn}); }
 .wtn-cm-dl-progress { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); }
-.wtn-cm-dl-msg { font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); }
+.wtn-cm-dl-msg { font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); white-space: normal; overflow-wrap: anywhere; user-select: text; }
+.wtn-cm-dl-msg-warn { color: var(--wtn-warn, ${TOKENS.warn}); }
 .wtn-cm-dl-hint { font-size: 11.5px; color: var(--wtn-ink-faint, ${TOKENS.inkFaint}); margin-top: 6px; line-height: 1.4; }
 .wtn-cm-dl-clear { width: 100%; }
 .wtn-cm-lookupbox { display: flex; flex-direction: column; gap: 8px; padding: 16px; max-width: 480px; }
@@ -2285,7 +2290,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
         };
         const resp = await startDownloadJob({
           kind: chosenKind, rootIndex: chosen.rootIndex, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
-          key: rKey, name: view.name, civitaiMeta, previewUrl,
+          key: rKey, name: view.name, civitaiMeta, previewUrl, sha256: view.sha256,
         }, pollIntervalMs);
         if (!downloadWasAccepted(resp)) {
           cardMessages.set(rKey, downloadStartMessage(resp));
@@ -2469,6 +2474,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       const resp = await startDownloadJob({
         kind: chosenKind, rootIndex: chosen.rootIndex, subfolder: "", filename: view.file_name, downloadUrl: view.download_url, sizeKb: view.size_kb,
         key: rKey, name: view.name, civitaiMeta, previewUrl: previewCandidates.length > 0 ? previewCandidates[0] : null,
+        sha256: view.sha256,
       }, pollIntervalMs);
       if (!downloadWasAccepted(resp)) {
         detailActionMessage = downloadStartMessage(resp);
@@ -2817,6 +2823,8 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
   // rather than a false "No downloads.").
   let downloadJobs = null;
   let downloadsOffline = false;
+  // jobId -> why the last Retry click on that row was refused.
+  const retryNotices = new Map();
 
   function renderDownloads() {
     downloadsWrap.innerHTML = "";
@@ -2877,6 +2885,26 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       });
       top.appendChild(cancelBtn);
     }
+    if (row.retryable) {
+      const retryBtn = el(targetDoc, "button", "wtn-cm-action wtn-cm-action-retry");
+      retryBtn.type = "button";
+      retryBtn.textContent = "Retry";
+      retryBtn.title = "Continue from the partial file if one was kept, otherwise start over.";
+      retryBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        retryBtn.disabled = true;
+        const resp = await retryDownload(row.jobId);
+        if (resp && (resp.reason === "started" || resp.reason === "queued")) {
+          retryNotices.delete(row.jobId);
+        } else {
+          retryNotices.set(row.jobId, downloadStartMessage(resp) || (resp && resp.message) || "Couldn't retry this download.");
+        }
+        await refreshDownloads();
+      });
+      top.appendChild(retryBtn);
+    } else {
+      retryNotices.delete(row.jobId);
+    }
     card.appendChild(top);
     if (row.pct !== null || row.progressText) {
       const progress = el(targetDoc, "div", "wtn-cm-dl-progress");
@@ -2896,6 +2924,13 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       const msg = el(targetDoc, "div", "wtn-cm-dl-msg");
       msg.textContent = row.message;
       card.appendChild(msg);
+    }
+    if (row.retryable && retryNotices.has(row.jobId)) {
+      // Why the last Retry click was refused (queue full, same file already
+      // active, ...) -- kept across the tab's re-renders until it succeeds.
+      const notice = el(targetDoc, "div", "wtn-cm-dl-msg wtn-cm-dl-msg-warn");
+      notice.textContent = retryNotices.get(row.jobId);
+      card.appendChild(notice);
     }
     return card;
   }

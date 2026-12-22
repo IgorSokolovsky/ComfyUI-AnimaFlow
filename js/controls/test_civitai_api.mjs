@@ -27,6 +27,7 @@ import {
   searchModels,
   searchUnscoped,
   startDownload,
+  retryDownload,
   fetchDestinations,
   deleteModel,
   savePreview,
@@ -1017,6 +1018,46 @@ await asyncTest("fetchDestinations: returns the map on success, null on a transp
     assert.equal(await fetchDestinations(), null);
     stubFetch(async () => { throw new Error("down"); });
     assert.equal(await fetchDestinations(), null);
+  } finally {
+    restoreFetch();
+  }
+});
+
+await asyncTest("retryDownload: POSTs the job id to /download/retry and returns the server's reply; never throws", async () => {
+  const calls = [];
+  try {
+    stubFetch(async (url, opts) => {
+      calls.push({ url: String(url), method: opts.method, body: JSON.parse(opts.body) });
+      return jsonResponse({ reason: "queued", message: "", job_id: "j9" });
+    });
+    const r = await retryDownload("j9");
+    assert.deepEqual(r, { reason: "queued", message: "", job_id: "j9" });
+    assert.deepEqual(calls, [{ url: "/wtn/model_browser/download/retry", method: "POST", body: { job_id: "j9" } }]);
+    assert.equal((await retryDownload("")).reason, "unknown_job");
+    assert.equal(calls.length, 1, "no fetch for a missing id");
+    stubFetch(async () => { throw new Error("down"); });
+    const down = await retryDownload("j9");
+    assert.equal(down.reason, "offline");
+    assert.equal(down.job_id, null);
+    stubFetch(async () => jsonResponse(null));
+    assert.equal((await retryDownload("j9")).reason, "offline");
+  } finally {
+    restoreFetch();
+  }
+});
+
+await asyncTest("startDownload: sends sha256 only when given", async () => {
+  const bodies = [];
+  try {
+    stubFetch(async (url, opts) => {
+      bodies.push(JSON.parse(opts.body));
+      return jsonResponse({ reason: "started", message: "", job_id: "j" });
+    });
+    const base = { kind: "loras", filename: "a.safetensors", downloadUrl: "https://civitai.com/x" };
+    await startDownload({ ...base, sha256: "ab".repeat(32) });
+    await startDownload(base);
+    assert.equal(bodies[0].sha256, "ab".repeat(32));
+    assert.ok(!("sha256" in bodies[1]));
   } finally {
     restoreFetch();
   }
