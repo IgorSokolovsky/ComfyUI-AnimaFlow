@@ -22,8 +22,8 @@ The blocks below are the same cells, for reading or copying piecemeal.
 | # | Cell | Contains |
 |---|---|---|
 | 1 | [Drive mount](#cell-1) | — |
-| 2 | [Backend](#cell-2) | defaults (seed for launcher_config.json on first run), config load / merge / save, step timing, ComfyUI requirements: skip the workflow-template media, Template media, fetched in the background at launch, shell helper: stream a command's output to a log callback, 01 Environment, 02 Node packs, Drive hardlink compatibility, 03 Extra pip, 04 Models, cold-start pre-warm, 05 Launch & tunnel, 06 Server log |
-| 3 | [Control panel](#cell-3) | 01 Environment, 02 Node packs, 03 Extra pip, 04 Models, 05 Launch & tunnel, 06 Server log, 07 Config, assemble |
+| 2 | [Backend](#cell-2) | is a requirement already satisfied?, install into PY_DEPS, defaults (seed for launcher_config.json on first run), config load / merge / save, secrets, step timing, ComfyUI requirements: skip the workflow-template media, Template media, fetched in the background at launch, shell helper: stream a command's output to a log callback, 01 Environment, 02 Node packs, Drive hardlink compatibility, 03 Extra pip, 04 Models, cold-start pre-warm, 05 Launch & tunnel, keep-alive, status, tunnel, 06 Server log |
+| 3 | [Control panel](#cell-3) | one long job at a time, 01 Environment, 02 Node packs, 03 Extra pip, 04 Models, 05 Launch & tunnel, 06 Server log, 07 Config, assemble |
 
 **Paste each cell below into its own Colab cell, in order.** They are not interchangeable: later cells use names earlier ones define, and cells shown as one block must stay one block.
 
@@ -49,7 +49,7 @@ REQUIRED_FOLDERS = [
     'models/checkpoints', 'models/controlnet', 'models/vae',
     'models/upscale_models', 'models/latent_upscale_models', 'models/clip',
     'models/unet', 'models/loras', 'models/ipadapter', 'models/clip_vision',
-    'models/text_encoders',
+    'models/text_encoders', 'models/diffusion_models',
     'custom_nodes', 'input', 'output', 'temp', 'user', 'my_workflows', 'pip_cache',
 ]
 for f in REQUIRED_FOLDERS:
@@ -64,8 +64,11 @@ print("Drive folders ready.")
 
 Sections inside this cell:
 
+- `is a requirement already satisfied?`
+- `install into PY_DEPS`
 - `defaults (seed for launcher_config.json on first run)`
 - `config load / merge / save`
+- `secrets`
 - `step timing`
 - `ComfyUI requirements: skip the workflow-template media`
 - `Template media, fetched in the background at launch`
@@ -77,6 +80,9 @@ Sections inside this cell:
 - `04 Models`
 - `cold-start pre-warm`
 - `05 Launch & tunnel`
+- `keep-alive`
+- `status`
+- `tunnel`
 - `06 Server log`
 
 ```python
@@ -129,24 +135,358 @@ def register_pydeps():
 
 _PTH_DIR = register_pydeps()
 
-def _pydeps_env():
-    """Belt-and-suspenders: also expose PY_DEPS via PYTHONPATH (helps pip's resolver
-    recognise already-target-installed packages so re-runs are fast no-ops)."""
-    pp = PY_DEPS + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
-    return {"PYTHONPATH": pp}
+# A dict, not a bare bool, so anything that changes pack files or PY_DEPS can
+# clear it without a global statement. See the pre-warm section.
+_PREWARM_DONE = {}
 
-def _dist_present(spec):
-    """Is this pip spec already installed (base env OR PY_DEPS, which is on sys.path)?
-    Checks by distribution name so import-name!=package-name doesn't matter."""
-    from importlib import metadata
-    import re as _re2
-    name = _re2.split(r"[<>=!~;\[\s]", spec.strip())[0]
-    if not name:
-        return True
+# ---- is a requirement already satisfied? ------------------------------------
+def _packaging():
+    """(Requirement, canonicalize_name). Colab ships `packaging`; pip's vendored
+    copy is the fallback."""
     try:
-        metadata.version(name); return True
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+    except ImportError:
+        from pip._vendor.packaging.requirements import Requirement
+        from pip._vendor.packaging.utils import canonicalize_name
+    return Requirement, canonicalize_name
+
+def _scan_pydeps():
+    """{distribution name: [(version, dist-info folder), ...]} for PY_DEPS, from ONE
+    directory listing -- reading every METADATA file off Drive would be slow."""
+    _, canon = _packaging()
+    out = {}
+    try:
+        entries = os.listdir(PY_DEPS)
+    except OSError:
+        return out
+    for entry in entries:
+        if entry.endswith(".dist-info"):
+            name, sep, version = entry[:-len(".dist-info")].rpartition("-")
+            if sep:
+                out.setdefault(canon(name), []).append((version, entry))
+    return out
+
+def _base_dist(name):
+    """The copy of `name` outside PY_DEPS (Colab's own site-packages), or None."""
+    from importlib import metadata
+    deps = os.path.abspath(PY_DEPS)
+    paths = [p for p in sys.path if os.path.abspath(p or ".") != deps]
+    return next(iter(metadata.distributions(name=name, path=paths)), None)
+
+def _version_ok(req, version):
+    try:
+        return req.specifier.contains(version, prereleases=True)
     except Exception:
         return False
+
+def _unsatisfied(specs, listing=None):
+    """None when every requirement string in `specs` is installed, dependencies and
+    extras included; otherwise a short reason. Anything that can't be judged (a URL,
+    an option line, unreadable metadata) counts as unsatisfied, so pip decides.
+
+    A distribution with more than one dist-info folder in PY_DEPS is never trusted:
+    `pip --target` straight into PY_DEPS used to write the NEW dist-info beside the
+    OLD code, so the metadata can claim a version that isn't on disk."""
+    from importlib import metadata
+    from pathlib import Path
+    try:
+        Requirement, canon = _packaging()
+        listing = _scan_pydeps() if listing is None else listing
+        queue = []
+        for spec in specs:
+            req = Requirement(spec)
+            if not req.marker or req.marker.evaluate({"extra": ""}):
+                queue.append(req)
+        seen = set()
+        while queue:
+            req = queue.pop()
+            name = canon(req.name)
+            key = (name, str(req.specifier), frozenset(req.extras))
+            if key in seen:
+                continue
+            seen.add(key)
+            if req.url:
+                return f"{name}: installed from a URL"
+            mine = listing.get(name, [])
+            if len(mine) > 1:
+                return f"{name}: {len(mine)} metadata folders in Drive deps"
+            dist = _base_dist(name)
+            if dist is None or not _version_ok(req, dist.version):
+                dist = None
+                if mine and _version_ok(req, mine[0][0]):
+                    dist = metadata.PathDistribution(Path(PY_DEPS) / mine[0][1])
+            if dist is None or dist.metadata is None or not dist.metadata.get("Name"):
+                return f"{name}{req.specifier} not installed"
+            for line in dist.requires or []:
+                dep = Requirement(line)
+                if not dep.marker or any(dep.marker.evaluate({"extra": e})
+                                         for e in (req.extras or [""])):
+                    queue.append(dep)
+        return None
+    except Exception as e:
+        return f"can't check ({type(e).__name__}: {e})"
+
+def _requirement_lines(path):
+    """The requirement strings in a requirements.txt. Raises on -r / -e / option
+    lines and continuations, which this launcher does not try to interpret."""
+    out = []
+    with open(path, encoding="utf-8-sig") as f:
+        for raw in f:
+            line = re.sub(r"(^|\s)#.*$", "", raw.rstrip("\n")).strip()
+            if not line:
+                continue
+            if line.startswith("-") or line.endswith("\\") or " --" in line:
+                raise ValueError(f"unsupported line: {line}")
+            out.append(line)
+    return out
+
+def requirements_satisfied(path):
+    try:
+        return _unsatisfied(_requirement_lines(path)) is None
+    except Exception:
+        return False
+
+# ---- install into PY_DEPS ---------------------------------------------------
+# pip never writes into PY_DEPS. `pip --target` handles whole TOP-LEVEL folders:
+# without --upgrade it skips one that exists (and still reports success, leaving
+# new metadata beside old code); with --upgrade it REPLACES it, deleting every
+# other package that shares the folder (google/, nvidia/). So pip installs into
+# an empty local folder and the result is merged here, file by file, using each
+# distribution's RECORD.
+MERGE_WORKERS = 16      # copies within one distribution: Drive cost is per-file latency
+
+def _record_path(entry):
+    """A RECORD entry as a path inside the target folder, or None if unsafe.
+    RECORD is relative to pip's private lib folder, so scripts and data read
+    "../../bin/x" while --target puts them at bin/x."""
+    if entry.startswith("../../"):
+        entry = entry[6:]
+    parts = [p for p in entry.split("/") if p not in ("", ".")]
+    if entry.startswith("/") or not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
+def _read_record(dist_info):
+    """Set of safe paths a distribution installed; None when it has no RECORD."""
+    import csv
+    try:
+        with open(os.path.join(dist_info, "RECORD"), encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+    except FileNotFoundError:
+        return None
+    return {p for p in (_record_path(r[0]) for r in rows if r) if p}
+
+def _inside_deps(path):
+    """False when a symlinked folder would lead `path` outside PY_DEPS."""
+    root = os.path.realpath(PY_DEPS)
+    parent = os.path.realpath(os.path.dirname(path))
+    return parent == root or parent.startswith(root + os.sep)
+
+def _remove_dep_file(rel):
+    """Delete one installed file (and its bytecode), then any folder left empty."""
+    path = os.path.join(PY_DEPS, rel)
+    if not _inside_deps(path):
+        return
+    doomed = [path]
+    folder, name = os.path.split(path)
+    cache = os.path.join(folder, "__pycache__")
+    if name.endswith(".py") and os.path.isdir(cache) and not os.path.islink(cache):
+        doomed += [os.path.join(cache, c) for c in os.listdir(cache)
+                   if c.startswith(name[:-3] + ".") and c.endswith(".pyc")]
+    for target in doomed:
+        if os.path.islink(target) or os.path.isfile(target):
+            os.remove(target)
+    for folder in (cache, os.path.dirname(path)):
+        while os.path.abspath(folder) != os.path.abspath(PY_DEPS):
+            try:
+                os.rmdir(folder)           # only succeeds when empty
+            except OSError:
+                break
+            folder = os.path.dirname(folder)
+
+def _copy_into_deps(stage, rels):
+    """Copy staged files into PY_DEPS with a small pool. Workers never log:
+    widgets only repaint from the main thread. Raises on the first failure."""
+    import concurrent.futures
+
+    def copy(rel):
+        src, dst = os.path.join(stage, rel), os.path.join(PY_DEPS, rel)
+        if not _inside_deps(dst):
+            raise OSError(f"{rel} would be written outside Drive deps")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.lexists(dst):
+            os.remove(dst)          # never truncate a file a running process has open
+        shutil.copyfile(src, dst)
+        if os.access(src, os.X_OK):
+            try:
+                os.chmod(dst, 0o755)
+            except OSError:
+                pass                # Drive may not keep the mode
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=MERGE_WORKERS)
+    try:
+        for future in [pool.submit(copy, rel) for rel in rels]:
+            future.result()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+def _retired_folders(canon_name):
+    """Old dist-info folders set aside by a merge that didn't finish."""
+    _, canon = _packaging()
+    out = []
+    for entry in os.listdir(PY_DEPS):
+        head, sep, _ = entry.partition(".dist-info.replaced")
+        if sep and canon(head.rpartition("-")[0]) == canon_name:
+            out.append(entry)
+    return out
+
+def _merge_dist(stage, info, rels, installed, records, log):
+    """Replace one distribution in PY_DEPS with the staged copy. The old metadata
+    is set aside FIRST and the new written LAST, so anything interrupted reads as
+    "not installed". The set-aside RECORD is kept until the merge succeeds, so a
+    retry still knows which old files to remove."""
+    name, old_infos = info["name"], [folder for _, folder in installed.get(info["name"], [])]
+    retired = _retired_folders(name)
+    old_files, blind = set(), False
+    for folder in old_infos + retired:
+        record = _read_record(os.path.join(PY_DEPS, folder))
+        if record is None:
+            blind = True
+        else:
+            old_files |= record
+    for folder in old_infos:
+        aside = os.path.join(PY_DEPS, folder.rpartition(".dist-info")[0] + ".dist-info.replaced")
+        n = 1
+        while os.path.lexists(aside):
+            aside, n = f"{aside.rsplit('.replaced', 1)[0]}.replaced{n}", n + 1
+        os.rename(os.path.join(PY_DEPS, folder), aside)
+        retired.append(os.path.basename(aside))
+    installed.pop(name, None)
+
+    if info["record"] is None:
+        log(f"   ⚠ {info['folder']} has no RECORD — copying without removing old files")
+    elif old_files:
+        if blind:
+            log(f"   ⚠ an old {name} has no RECORD — some of its files may be left behind")
+        shared = records()
+        if shared is None:
+            log(f"   ⚠ couldn't read other packages' RECORDs — keeping old {name} files")
+        else:
+            keep = set().union(*[files for other, files in shared.items() if other != name])
+            for rel in sorted(old_files - keep):
+                top = rel.split("/", 1)[0]
+                if ".dist-info" not in top:
+                    _remove_dep_file(rel)
+
+    _copy_into_deps(stage, rels)
+
+    final = os.path.join(PY_DEPS, info["folder"])
+    partial = final + ".partial"
+    shutil.rmtree(partial, ignore_errors=True)
+    # File by file: copytree also copies folder permissions, which FUSE may refuse.
+    staged_info = os.path.join(stage, info["folder"])
+    for root, _, files in os.walk(staged_info):
+        target = os.path.join(partial, os.path.relpath(root, staged_info))
+        os.makedirs(target, exist_ok=True)
+        for f in files:
+            shutil.copyfile(os.path.join(root, f), os.path.join(target, f))
+    os.rename(partial, final)
+    for folder in retired:
+        shutil.rmtree(os.path.join(PY_DEPS, folder), ignore_errors=True)
+    installed[name] = [(info["version"], info["folder"])]
+
+def _merge_stage(stage, log, force):
+    """Merge a `pip --target` result into PY_DEPS. True when everything landed."""
+    staged_files = set()
+    for root, _, files in os.walk(stage):
+        rel = os.path.relpath(root, stage)
+        for f in files:
+            path = f if rel == "." else f"{rel}/{f}".replace(os.sep, "/")
+            if ".dist-info" not in path.split("/", 1)[0]:
+                staged_files.add(path)
+    _, canon = _packaging()
+    dists, covered = [], set()
+    for folder in sorted(os.listdir(stage)):
+        if not folder.endswith(".dist-info"):
+            continue
+        name, _, version = folder[:-len(".dist-info")].rpartition("-")
+        record = _read_record(os.path.join(stage, folder))
+        covered |= record or set()
+        dists.append({"name": canon(name), "version": version, "folder": folder, "record": record})
+
+    installed = _scan_pydeps()
+    cache = {}
+
+    def records():
+        """{name: files} for everything in PY_DEPS, read once and only if needed."""
+        if "all" not in cache:
+            import concurrent.futures
+            entries = [(n, folder) for n, items in installed.items() for _, folder in items]
+            found = {}
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=MERGE_WORKERS) as pool:
+                    results = pool.map(lambda e: _read_record(os.path.join(PY_DEPS, e[1])), entries)
+                    for (n, _), files in zip(entries, results):
+                        found.setdefault(n, set()).update(files or ())
+            except (OSError, UnicodeError):
+                return None
+            cache["all"] = found
+        return cache["all"]
+
+    failed, merged, unchanged = [], 0, 0
+
+    def merge(info, rels):
+        nonlocal merged
+        try:
+            _merge_dist(stage, info, rels, installed, records, log)
+            merged += 1
+            if "all" in cache:
+                cache["all"][info["name"]] = info["record"] or set()
+        except Exception as e:
+            failed.append(info["name"])
+            log(f"   ✗ {info['name']} was not installed: {e}")
+
+    for info in dists:
+        if info["record"] is None:
+            continue
+        have = installed.get(info["name"], [])
+        if (not force and len(have) == 1 and have[0][0] == info["version"]
+                and os.path.isfile(os.path.join(PY_DEPS, have[0][1], "METADATA"))):
+            unchanged += 1          # same version: don't rewrite torch-sized packages
+            continue
+        merge(info, sorted(info["record"] & staged_files))
+    try:
+        _copy_into_deps(stage, sorted(staged_files - covered))
+    except OSError as e:
+        failed.append("files outside any RECORD")
+        log(f"   ✗ couldn't copy files that no RECORD lists: {e}")
+    else:
+        for info in dists:          # their files were among the unlisted ones
+            if info["record"] is None:
+                merge(info, [])
+    log(f"   · Drive deps: {merged} package(s) written, {unchanged} unchanged")
+    if failed:
+        log("   ✗ not installed: " + ", ".join(failed))
+    return not failed
+
+def _pip_target(args, log, force=False):
+    """pip install into PY_DEPS: into an empty local folder first, then merged
+    (see above). If pip fails, PY_DEPS is untouched. `force` rewrites packages
+    that are already there at the same version."""
+    import importlib, tempfile
+    _PREWARM_DONE.clear()          # whatever lands in PY_DEPS is cold on Drive
+    stage = tempfile.mkdtemp(prefix="pydeps_stage_")      # local disk, not Drive
+    try:
+        rc = _run(PIP + ["install", "--cache-dir", PIP_CACHE, "--target", stage] + list(args), log)
+        if rc != 0:
+            return rc
+        with timed("merge into Drive deps", log):
+            ok = _merge_stage(stage, log, force)
+        importlib.invalidate_caches()
+        return 0 if ok else 1
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 def _pydeps_has_content():
     """True once the Drive deps folder holds at least one installed package."""
@@ -170,7 +510,8 @@ DEFAULT_CONFIG = {
                  "comfy_ref_mode": "master", "comfy_ref": "v0.28.3",
                  "frontend_override": False,
                  "frontend_version": "Comfy-Org/ComfyUI_frontend@1.48.5",
-                 "ngx_unsigned_load": False},
+                 "ngx_unsigned_load": False, "keep_alive": False,
+                 "require_password": False, "tunnel_user": "comfy"},
     "node_packs": [
         {"name": "ComfyUI-AnimaFlow",             "url": "https://github.com/IgorSokolovsky/ComfyUI-AnimaFlow.git",    "enabled": True},
         {"name": "ComfyUI_IPAdapter_plus",        "url": "https://github.com/cubiq/ComfyUI_IPAdapter_plus.git",        "enabled": True},
@@ -199,7 +540,7 @@ DEFAULT_CONFIG = {
         {"folder": "models/ipadapter",       "file": "ip-adapter-plus-face_sdxl_vit-h.safetensors", "url": "https://huggingface.co/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus-face_sdxl_vit-h.safetensors",        "enabled": True},
         {"folder": "models/controlnet",      "file": "OpenPoseXL2.safetensors",                     "url": "https://huggingface.co/thibaud/controlnet-openpose-sdxl-1.0/resolve/main/OpenPoseXL2.safetensors",                 "enabled": True},
         {"folder": "models/controlnet",      "file": "diffusers_xl_depth_full.safetensors",         "url": "https://huggingface.co/diffusers/controlnet-depth-sdxl-1.0/resolve/main/diffusion_pytorch_model.safetensors",     "enabled": True},
-        {"folder": "models/upscale_models",  "file": "4x_NMKD-Siax_200k.pth",                       "url": "https://icedrive.net/1/43GNBihZyi",                                                                                    "enabled": True},
+        {"folder": "models/upscale_models",  "file": "4x_NMKD-Siax_200k.pth",                       "url": "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/4x_NMKD-Siax_200k.pth",                                          "enabled": True},
         {"folder": "models/text_encoders",   "file": "qwen_3_06b_base.safetensors",                 "url": "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors",  "enabled": True},
     ],
     "tunnel": {"pinggy_token": "", "remember_token": True},
@@ -223,15 +564,17 @@ def _merge_list(saved_list, default_list, key_fn, seen_keys):
         seen.add(k)
     return result, sorted(seen)
 
-def load_config():
-    saved = {}
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH) as f:
-                saved = json.load(f)
-        except Exception as e:
-            print("⚠ config parse error — starting from defaults:", e)
-            saved = {}
+# The old default for the Siax upscaler was an icedrive WEB PAGE: wget saved the
+# HTML under the model's name. Saved configs keep their own URLs, so this one
+# exact URL is rewritten on load.
+_DEAD_MODEL_URLS = {
+    "https://icedrive.net/1/43GNBihZyi":
+        "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/4x_NMKD-Siax_200k.pth",
+}
+CONFIG_NOTICES = []              # problems the panel must show, not just print
+_CONFIG_STATE = {"blocked": False}   # True: a damaged file couldn't be backed up
+
+def _build_config(saved):
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     for sect in ("paths", "settings", "tunnel"):
         cfg[sect].update(saved.get(sect, {}))
@@ -242,13 +585,129 @@ def load_config():
     cfg["models"], cfg["_seen_default_models"] = _merge_list(
         saved.get("models", []), DEFAULT_CONFIG["models"],
         _model_key, saved.get("_seen_default_models", []))
+    for m in cfg["models"]:
+        m["url"] = _DEAD_MODEL_URLS.get(m.get("url"), m.get("url"))
+    return cfg
+
+def default_config():
+    return _build_config({})
+
+def _read_config(path):
+    """-> (cfg, raw text). Raises when the file isn't a usable launcher config."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    saved = json.loads(text)
+    if not isinstance(saved, dict):
+        raise ValueError("not a JSON object")
+    for key, kind in (("paths", dict), ("settings", dict), ("tunnel", dict),
+                      ("node_packs", list), ("models", list), ("extra_pip", str)):
+        if key in saved and not isinstance(saved[key], kind):
+            raise ValueError(f'"{key}" is not a {kind.__name__}')
+    for key, needed in (("node_packs", ("name",)), ("models", ("folder", "file", "url"))):
+        for item in saved.get(key, []):
+            if not isinstance(item, dict) or not all(isinstance(item.get(n), str) for n in needed):
+                raise ValueError(f'bad entry in "{key}"')
+    return _build_config(saved), text
+
+def _write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)           # never leaves a half-written file
+
+def _backup_name(kind):
+    base = f"{CONFIG_PATH}.{kind}-{time.strftime('%Y%m%d-%H%M%S')}"
+    path, n = base, 1
+    while os.path.exists(path):
+        path, n = f"{base}-{n}", n + 1
+    return path
+
+def _notice(msg):
+    CONFIG_NOTICES.append(msg)
+    print("⚠", msg)
+
+def load_config():
+    """Saved config merged over the defaults. A damaged file is copied aside BEFORE
+    anything can overwrite it, then the last good copy (`.bak`) is used."""
+    CONFIG_NOTICES.clear()
+    _CONFIG_STATE["blocked"] = False
+    if not os.path.exists(CONFIG_PATH):
+        return default_config()
+    bak = CONFIG_PATH + ".bak"
+    try:
+        cfg, text = _read_config(CONFIG_PATH)
+    except Exception as e:
+        damaged = _backup_name("damaged")
+        try:
+            shutil.copyfile(CONFIG_PATH, damaged)
+            _notice(f"The saved config is damaged ({e}). A copy was kept at {damaged}")
+        except Exception as copy_error:
+            _CONFIG_STATE["blocked"] = True
+            _notice(f"The saved config is damaged ({e}) and could NOT be backed up "
+                    f"({copy_error}). Nothing will be saved, so {CONFIG_PATH} stays as it is.")
+        try:
+            cfg, _ = _read_config(bak)
+            _notice("Recovered your settings from the last good copy (.bak).")
+        except Exception:
+            cfg = default_config()
+            _notice("No usable .bak copy — showing the defaults.")
+    else:
+        try:
+            _write_atomic(bak, text)
+        except Exception as e:
+            print("⚠ couldn't refresh the config .bak:", e)
+    _remember_secret(cfg["tunnel"].get("pinggy_token"), 6)
     return cfg
 
 def save_config(cfg):
-    tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, CONFIG_PATH)   # atomic — never leaves a half-written file
+    """False (and nothing written) while a damaged, un-backed-up file is in place."""
+    if _CONFIG_STATE["blocked"]:
+        return False
+    text = json.dumps(cfg, indent=2)
+    _write_atomic(CONFIG_PATH, text)
+    try:
+        _write_atomic(CONFIG_PATH + ".bak", text)
+    except Exception as e:
+        print("⚠ couldn't write the config .bak:", e)
+    return True
+
+def backup_config_for_reset():
+    """Copy the config aside before a reset, WITHOUT the pinggy token (a reset is
+    how the token gets cleared). Returns the path, or None with no config yet.
+    Raises when the copy can't be made, so the reset doesn't happen."""
+    if not os.path.exists(CONFIG_PATH):
+        return None
+    path = _backup_name("before-reset")
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        saved["tunnel"]["pinggy_token"] = ""
+    except (ValueError, KeyError, TypeError):
+        shutil.copyfile(CONFIG_PATH, path)     # damaged: keep the bytes as they are
+    else:
+        _write_atomic(path, json.dumps(saved, indent=2))
+    return path
+
+# ---- secrets ----------------------------------------------------------------
+# Kept across a re-run of this cell, so redaction doesn't forget.
+_SECRETS = globals().get("_SECRETS", set())
+
+def _remember_secret(value, min_len=1):
+    if value and len(value) >= min_len:
+        _SECRETS.add(value)
+
+def redact(text):
+    out = str(text)
+    for secret in sorted(_SECRETS, key=len, reverse=True):
+        out = out.replace(secret, "••••")
+    return out
+
+def masked_config_json(cfg):
+    """The config as shown in the panel: the same, with the token masked."""
+    view = copy.deepcopy(cfg)
+    if view.get("tunnel", {}).get("pinggy_token"):
+        view["tunnel"]["pinggy_token"] = "••••••••"
+    return json.dumps(view, indent=2)
 
 # ---- step timing ------------------------------------------------------------
 # A Colab cold start is dominated by costs that are easy to mis-attribute: a
@@ -388,23 +847,23 @@ def install_comfy_requirements(force, log):
     req_path = os.path.join(COMFY_PATH, "requirements.txt")
     base = PIP + ["install", "--cache-dir", PIP_CACHE] + (["--force-reinstall"] if force else [])
 
-    def _stock(label):
+    def _pip(label, args):
         with timed(label, log):
-            _run(base + ["-r", req_path], log)
+            return _run(base + args, log) == 0
+
+    def _stock(label):
+        return _pip(label, ["-r", req_path])
 
     if not SKIP_TEMPLATE_MEDIA:
-        _stock("pip: ComfyUI requirements (stock, media included)")
-        return
+        return _stock("pip: ComfyUI requirements (stock, media included)")
     try:
         filtered, tmpl_line = _split_templates_requirement(open(req_path).read())
     except Exception as e:
         log(f"   · couldn't read requirements.txt ({e})")
-        _stock("pip: ComfyUI requirements")
-        return
+        return _stock("pip: ComfyUI requirements")
     if tmpl_line is None:
         log(f"   · no {_TEMPLATES_PKG} pin in requirements.txt — installing stock")
-        _stock("pip: ComfyUI requirements")
-        return
+        return _stock("pip: ComfyUI requirements")
 
     try:
         # tempfile, not a hardcoded /content path: this helper must never be the
@@ -416,18 +875,14 @@ def install_comfy_requirements(force, log):
             f.write(filtered)
     except Exception as e:
         log(f"   · couldn't stage a filtered requirements file ({e})")
-        _stock("pip: ComfyUI requirements")
-        return
+        return _stock("pip: ComfyUI requirements")
     log(f"   · skipping workflow-template media (~659 MB) · keeping {tmpl_line}")
-    with timed("pip: ComfyUI requirements (no template media)", log):
-        _run(base + ["-r", tmp_req], log)
-    with timed("pip: workflow-templates (--no-deps)", log):
-        _run(base + ["--no-deps", tmpl_line], log)
+    ok = _pip("pip: ComfyUI requirements (no template media)", ["-r", tmp_req])
+    ok = _pip("pip: workflow-templates (--no-deps)", ["--no-deps", tmpl_line]) and ok
     core = _templates_core_requirements(log)
     if core:
         log(f"   · restoring non-media parts: {', '.join(core)}")
-        with timed("pip: workflow-templates core + json", log):
-            _run(base + core, log)
+        ok = _pip("pip: workflow-templates core + json", core) and ok
         # pip prints a red ERROR block here listing the seven media packages as
         # "not installed". That IS this feature working -- the dependency graph is
         # deliberately incomplete -- and the install itself succeeds. Said out loud
@@ -438,8 +893,8 @@ def install_comfy_requirements(force, log):
             "that is the skip working, not a failure.")
     else:
         log("   ⚠ couldn't pin core/json — falling back to the stock templates install")
-        with timed("pip: workflow-templates (stock fallback)", log):
-            _run(base + [tmpl_line], log)
+        ok = _pip("pip: workflow-templates (stock fallback)", [tmpl_line]) and ok
+    return ok
 
 # ---- Template media, fetched in the background at launch --------------------
 # The bootstrap skips the 659 MB of template media (SKIP_TEMPLATE_MEDIA, above),
@@ -504,6 +959,8 @@ def _pin_satisfied(pin):
     except Exception:
         return False
 
+_MEDIA_JOB = globals().get("_MEDIA_JOB", {})
+
 def start_template_media_install(log):
     """Kick off the download in a background thread and return a job handle, or
     None when there is nothing to do. Never raises: a missing thumbnail is not
@@ -514,6 +971,9 @@ def start_template_media_install(log):
     and finish_template_media_install() logs the result."""
     if not TEMPLATE_MEDIA_AT_LAUNCH:
         return None
+    running = _MEDIA_JOB.get("job")
+    if running and running["thread"].is_alive():
+        return running          # an interrupted launch left it going: don't start a 2nd pip
     pins = _templates_media_requirements(log)
     if not pins:
         return None
@@ -537,6 +997,7 @@ def start_template_media_install(log):
             job["rc"], job["tail"] = -1, f"{type(e).__name__}: {e}"
     th = threading.Thread(target=_work, name="template-media", daemon=True)
     job["thread"] = th
+    _MEDIA_JOB["job"] = job
     th.start()
     log(f"▸ template media: fetching {len(missing)} package(s) in the background…")
     return job
@@ -586,24 +1047,36 @@ def _run(cmd, log, cwd=None, extra_env=None):
         cmd = ["stdbuf", "-oL", "-eL"] + list(cmd)
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
-    for line in proc.stdout:
-        log(line.rstrip())
-    proc.wait()
+    try:
+        for line in proc.stdout:
+            log(line.rstrip())
+        proc.wait()
+    finally:
+        if proc.poll() is None:      # interrupted: don't leave wget/pip writing behind us
+            proc.kill()
+            proc.wait()
     return proc.returncode
 
 def _git_head(path):
     return subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
                           capture_output=True, text=True).stdout.strip()
 
-def _install_reqs(path, log):
+def _install_reqs(path, log, skip_if_satisfied=False, force=False):
+    """True on success (or nothing to do). `skip_if_satisfied` starts no pip at all
+    when the metadata says every requirement is already there."""
     req = os.path.join(path, "requirements.txt")
-    if os.path.exists(req):
-        log("   · installing requirements…")
-        with timed(f"pip: {os.path.basename(path.rstrip('/'))} requirements → Drive deps", log):
-            _run(PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS, "-r", req],
-                 log, extra_env=_pydeps_env())
-    else:
+    if not os.path.exists(req):
         log("   · no requirements.txt")
+        return True
+    if skip_if_satisfied and requirements_satisfied(req):
+        log("   · requirements already satisfied — pip skipped")
+        return True
+    log("   · installing requirements…")
+    with timed(f"pip: {os.path.basename(path.rstrip('/'))} requirements → Drive deps", log):
+        rc = _pip_target(["-r", req], log, force)
+    if rc != 0:
+        log(f"   ✗ requirements failed for {os.path.basename(path.rstrip('/'))}")
+    return rc == 0
 
 # ---- 01 Environment ---------------------------------------------------------
 def link_drive_folders(log):
@@ -650,46 +1123,71 @@ def checkout_comfy(ref, log):
 
     Only master gets a pull; a tag checkout is a detached HEAD, where `git pull`
     fails."""
-    _run(["git", "-C", COMFY_PATH, "fetch", "--tags", "--force", "origin"], log)
+    ok = _run(["git", "-C", COMFY_PATH, "fetch", "--tags", "--force", "origin"], log) == 0
+    if not ok:
+        log("   ✗ git fetch failed — using what is already on disk")
     target = ref or "master"
     log(f"▸ checkout ComfyUI @ {target}")
     if _run(["git", "-C", COMFY_PATH, "checkout", "-f", target], log) != 0:
         log(f"   ✖ no such ref '{target}' — staying put. Check the tag name.")
         return False
-    if not ref:
-        _run(["git", "-C", COMFY_PATH, "pull", "--ff-only"], log)
+    if not ref and _run(["git", "-C", COMFY_PATH, "pull", "--ff-only"], log) != 0:
+        log("   ✗ git pull failed — ComfyUI was not updated")
+        ok = False
     _comfy_version(log)
-    return True
+    return ok
 
 def bootstrap_env(force, log, ref=""):
+    """True only when every step succeeded; otherwise the failed ones are listed."""
+    failed = []
+
+    def finish():
+        if failed:
+            log("✗ Environment NOT ready — failed: " + ", ".join(failed))
+        else:
+            log("✔ Environment ready.")
+        timing_summary(log, note="environment")
+        return not failed
+
     if not os.path.exists(COMFY_PATH):
         log("▸ cloning ComfyUI…")
         # full clone (no --depth): a shallow one has no tags to check out
         with timed("clone ComfyUI (109 MB, full history)", log):
-            _run(["git", "clone", "https://github.com/Comfy-Org/ComfyUI.git", COMFY_PATH], log)
+            rc = _run(["git", "clone", "https://github.com/Comfy-Org/ComfyUI.git", COMFY_PATH], log)
+        if rc != 0:
+            failed.append("clone ComfyUI")
+            return finish()          # every later step needs the checkout
         with timed("checkout ComfyUI", log):
-            checkout_comfy(ref, log)
+            if not checkout_comfy(ref, log):
+                failed.append("checkout ComfyUI")
     else:
         log("▸ git fetch ComfyUI")
         with timed("fetch + checkout ComfyUI", log):
-            checkout_comfy(ref, log)
+            if not checkout_comfy(ref, log):
+                failed.append("update ComfyUI")
 
     log("▸ pip install ComfyUI requirements" + ("  (--force-reinstall)" if force else ""))
-    install_comfy_requirements(force, log)
+    if not install_comfy_requirements(force, log):
+        failed.append("ComfyUI requirements")
 
     log("▸ symlinking Drive folders")
-    with timed("symlink Drive folders", log):
-        link_drive_folders(log)
+    try:
+        with timed("symlink Drive folders", log):
+            link_drive_folders(log)
+    except OSError as e:
+        log(f"   ✗ {e}")
+        failed.append("symlink Drive folders")
 
     mgr = os.path.join(CN_DIR, "ComfyUI-Manager")
     if not os.path.exists(mgr):
         log("▸ installing ComfyUI-Manager")
         with timed("clone ComfyUI-Manager", log):
-            _run(["git", "clone", "https://github.com/ltdrdata/ComfyUI-Manager.git", mgr], log)
+            if _run(["git", "clone", "https://github.com/ltdrdata/ComfyUI-Manager.git", mgr], log) != 0:
+                failed.append("clone ComfyUI-Manager")
     else:
         log("▸ ComfyUI-Manager present")
 
-    # Manager's OWN requirements -> Drive deps, every bootstrap.
+    # Manager's OWN requirements -> Drive deps, checked every bootstrap.
     #
     # Manager's prestartup_script checks that git/toml/rich/chardet/nh3 import
     # and, on ModuleNotFoundError, runs `pip install -r requirements.txt` with NO
@@ -703,9 +1201,10 @@ def bootstrap_env(force, log, ref=""):
     # and `install_all_reqs` only walks that list -- so every other pack's deps
     # were persisted to Drive and Manager's never were.
     #
-    # Repeat runs are a fast no-op: `_pydeps_env` puts PY_DEPS on PYTHONPATH so
-    # pip recognises what is already installed there.
-    _install_reqs(mgr, log)
+    # pip is only started when something is actually missing: `pip --target`
+    # reinstalls everything each time it runs. Force overrides the check.
+    if not _install_reqs(mgr, log, skip_if_satisfied=not force, force=force):
+        failed.append("ComfyUI-Manager requirements")
 
     try:
         import torch
@@ -713,8 +1212,7 @@ def bootstrap_env(force, log, ref=""):
         log(f"CUDA: {torch.cuda.is_available()} · {dev}")
     except Exception as e:
         log(f"torch check skipped: {e}")
-    log("✔ Environment ready.")
-    timing_summary(log, note="environment")
+    return finish()
 
 # ---- 02 Node packs ----------------------------------------------------------
 def sync_packs(cfg, log):
@@ -724,6 +1222,7 @@ def sync_packs(cfg, log):
              if p.get("enabled", True) and p.get("name") and p.get("url")]
     log(f"Mode: {mode} · {len(packs)} pack(s)")
     installed = 0
+    failed = []
     for p in packs:
         name, url = p["name"], p["url"]
         path = os.path.join(CN_DIR, name)
@@ -733,23 +1232,35 @@ def sync_packs(cfg, log):
             with timed(f"clone pack {name}", log):
                 rc_clone = _run(["git", "clone", url, path], log)
             if rc_clone != 0:
-                log("   ✗ clone failed"); continue
-            _install_reqs(path, log); installed += 1
+                log(f"   ✗ clone failed: {name}"); failed.append(f"{name} (clone)"); continue
+            installed += 1
+            if not _install_reqs(path, log, force=mode == "force"):
+                failed.append(f"{name} (requirements)")
             continue
         if mode == "skip":
             log("   · exists — skipping"); continue
         before = _git_head(path)
         if name in DRIVE_LINK_PACKS:
             revert_drive_link_patch(path, log)
-        _run(["git", "-C", path, "pull", "--ff-only"], log)
+        pulled = _run(["git", "-C", path, "pull", "--ff-only"], log) == 0
         after = _git_head(path)
-        if before != after:
+        if not pulled:
+            # Nothing is discarded: local changes stay, and git's own message
+            # above says why it refused.
+            log(f"   ✗ git pull failed: {name} was NOT updated")
+            failed.append(f"{name} (git pull)")
+        elif before != after:
             log(f"   · updated {before[:7]} → {after[:7]}")
         else:
             log("   · already up to date")
         if before != after or mode == "force":
-            _install_reqs(path, log); installed += 1
-    log(f"✔ Done · {installed} pack(s) touched requirements.")
+            installed += 1
+            if not _install_reqs(path, log, force=mode == "force"):
+                failed.append(f"{name} (requirements)")
+    if failed:
+        log(f"✗ Finished with {len(failed)} failure(s): " + ", ".join(failed))
+    else:
+        log(f"✔ Done · {installed} pack(s) touched requirements.")
     apply_drive_link_patch(log)
     _PREWARM_DONE.clear()   # new/updated pack files are cold again
     timing_summary(log, note="packs")
@@ -840,7 +1351,7 @@ def install_all_reqs(cfg, log, force=False):
     """Install requirements.txt for every enabled pack in ONE pip pass → Drive deps.
     Persisted, so this is a catch-all for a fresh setup or a newly added node — NOT a
     per-session step. If the Drive folder is already populated it no-ops instantly
-    unless Force is set (which adds --upgrade to actually refresh)."""
+    unless Force is set."""
     if not force and _pydeps_has_content():
         log("✔ Drive deps already populated — skipping (tick Force to reinstall/refresh).")
         return
@@ -850,18 +1361,23 @@ def install_all_reqs(cfg, log, force=False):
     if not req_files:
         log("No requirements.txt files found among enabled packs."); return
     log(f"{'Force: ' if force else ''}Installing {len(req_files)} requirements file(s) → Drive deps, one pass…")
-    cmd = PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS] + (["--upgrade"] if force else [])
+    args = []
     for r in req_files:
-        cmd += ["-r", r]
-    if _run(cmd, log, extra_env=_pydeps_env()) != 0:
+        args += ["-r", r]
+    failed = []
+    if _pip_target(args, log, force) != 0:
         # one bad/conflicting file sinks the combined pass — isolate per-pack so the
         # rest still install, and the culprit is obvious in the log.
         log("⚠ combined pass failed — retrying per-pack to isolate the culprit…")
-        per = PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS] + (["--upgrade"] if force else [])
         for r in req_files:
-            log(f"▸ {os.path.basename(os.path.dirname(r))}")
-            _run(per + ["-r", r], log, extra_env=_pydeps_env())
-    log("✔ Requirements pass complete.")
+            name = os.path.basename(os.path.dirname(r))
+            log(f"▸ {name}")
+            if _pip_target(["-r", r], log, force) != 0:
+                failed.append(name)
+    if failed:
+        log("✗ Requirements NOT complete — failed: " + ", ".join(failed))
+    else:
+        log("✔ Requirements pass complete.")
 
 # ---- 03 Extra pip -----------------------------------------------------------
 def install_extra_pip(text, log, force=False):
@@ -870,37 +1386,31 @@ def install_extra_pip(text, log, force=False):
     if not pkgs:
         log("⚠ Nothing to install."); return
     if not force:
-        pkgs = [p for p in pkgs if not _dist_present(p)]   # only what's genuinely missing
+        # Only what is missing or at the wrong version. Option flags (--index-url …)
+        # can't be judged one token at a time, so their presence runs the lot.
+        if not any(p.startswith("-") for p in pkgs):
+            listing = _scan_pydeps()
+            pkgs = [p for p in pkgs if _unsatisfied([p], listing) is not None]
         if not pkgs:
             log("✔ All listed packages already present — nothing to do (tick Force to reinstall).")
             return
         log(f"▸ installing {len(pkgs)} missing package(s) → Drive deps")
     else:
         log(f"▸ Force: (re)installing {len(pkgs)} package(s) → Drive deps")
-    # --upgrade ALWAYS, not only on Force. With --target, pip SKIPS a package whose
-    # directory already exists and still reports "Successfully installed" -- the only
-    # hint is a WARNING ("Target directory ... already exists. Specify --upgrade to
-    # force replacement."), which scrolls past in a long log. On 2026-12-21 that lie
-    # cost a restart and a failed render: a SageAttention wheel read as installed
-    # while the old files were still in place. PY_DEPS persists on Drive, so the
-    # stale directory is permanent and the trap fires every session until forced.
-    # only-if-needed is already pip's default strategy; naming it keeps a future pip
-    # default from widening this into "upgrade every dependency in PY_DEPS".
-    base = PIP + ["install", "--cache-dir", PIP_CACHE, "--target", PY_DEPS,
-                  "--upgrade", "--upgrade-strategy", "only-if-needed"]
-    if _run(base + pkgs, log, extra_env=_pydeps_env()) != 0:
+    failed = []
+    if _pip_target(pkgs, log, force) != 0:
         # one bad/unbuildable package (e.g. a typo or an abandoned project) fails the
         # whole batch — retry per-package so the good ones still land and the culprit
         # is named instead of silently taking everything down with it.
         log("⚠ batch failed — installing one-by-one to isolate the bad package…")
-        failed = []
         for p in pkgs:
             log(f"▸ {p}")
-            if _run(base + [p], log, extra_env=_pydeps_env()) != 0:
+            if _pip_target([p], log, force) != 0:
                 failed.append(p)
-        if failed:
-            log("✗ could not install: " + ", ".join(failed))
-    log("✔ Done.")
+    if failed:
+        log("✗ could not install: " + ", ".join(failed))
+    else:
+        log("✔ Done.")
 
 # ---- 04 Models --------------------------------------------------------------
 # The subfolders a model can land in, as ComfyUI names them (no "models/" prefix —
@@ -920,27 +1430,100 @@ def normalize_model_folder(raw):
     root = f.split("/", 1)[0]
     return f if root == "models" or root in NON_MODEL_ROOTS else "models/" + f
 
+# A web page or an empty file under a model's name is what a failed download used
+# to leave. Only files this small are opened to check: every read is a Drive
+# round trip, and no real model is mistaken for HTML.
+MODEL_SNIFF_MAX_BYTES = 5 << 20
+
+def _looks_like_web_page(head):
+    head = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return head.startswith(b"<") and any(
+        tag in head for tag in (b"<!doctype html", b"<html", b"<head", b"<body", b"<?xml"))
+
+def model_state(m):
+    """"present" · "missing" · "broken" (empty, or a saved web page). Never deletes."""
+    path = os.path.join(GDRIVE_BASE, m["folder"], m["file"])
+    try:
+        if not os.path.exists(path):
+            return "missing"
+        if os.path.isdir(path):
+            return "present"
+        size = os.path.getsize(path)
+        if size == 0:
+            return "broken"
+        if size <= MODEL_SNIFF_MAX_BYTES:
+            with open(path, "rb") as f:
+                if _looks_like_web_page(f.read(1024)):
+                    return "broken"
+    except OSError:
+        pass          # unreadable for now is not the same as broken
+    return "present"
+
 def model_present(m):
-    return os.path.exists(os.path.join(GDRIVE_BASE, m["folder"], m["file"]))
+    return model_state(m) == "present"
+
+def _download_problem(path, final_name):
+    """Why the downloaded file must not be kept, or None."""
+    size = os.path.getsize(path)
+    if size == 0:
+        return "the server sent an empty file"
+    with open(path, "rb") as f:
+        head = f.read(1024)
+        if _looks_like_web_page(head):
+            return ("the URL returned a web page, not a model — use a direct file link "
+                    "(on Hugging Face: a /resolve/ URL, not /blob/)")
+        if not final_name.lower().endswith(".safetensors"):
+            return None
+        # 8-byte header length, then that many bytes of JSON, then the tensor data.
+        length = int.from_bytes(head[:8], "little")
+        if not (2 <= length <= min(size - 8, 100 << 20)) or head[8:9] != b"{":
+            return "not a safetensors file (bad header)"
+        f.seek(8)
+        try:
+            header = json.loads(f.read(length))
+            end = max((v["data_offsets"][1] for k, v in header.items() if k != "__metadata__"),
+                      default=0)
+        except Exception:
+            return "not a safetensors file (unreadable header)"
+        if 8 + length + end > size:
+            return "the file is truncated"
+    return None
 
 def download_models(cfg, log):
-    sel = [m for m in cfg["models"] if not model_present(m) and m.get("enabled", True)]
+    sel = [m for m in cfg["models"] if m.get("enabled", True) and not model_present(m)]
     if not sel:
-        log("Nothing to download — all present."); return
+        log("Nothing to download — every ticked model is present."); return
+    failed = []
     for m in sel:
-        dest_dir = os.path.join(GDRIVE_BASE, m["folder"])
-        os.makedirs(dest_dir, exist_ok=True)
-        fpath = os.path.join(dest_dir, m["file"])
+        fpath = os.path.join(GDRIVE_BASE, m["folder"], m["file"])
+        part = fpath + ".part"
         log(f"▸ {m['file']}")
-        with timed(f"download {m['file']} (wget, single stream)", log):
-            rc = _run(["wget", "--progress=dot:giga", "-O", fpath, m["url"]], log)
-        if rc == 0 and os.path.getsize(fpath) > 0:
-            log("   · saved to Drive")
-        else:
-            log("   ✗ download failed")
-            if os.path.exists(fpath) and os.path.getsize(fpath) == 0:
-                os.remove(fpath)   # don't leave a 0-byte file that masks the missing model
-    log("✔ Models ready.")
+        try:
+            os.makedirs(os.path.dirname(fpath), exist_ok=True)
+            # Always a clean start: resuming (wget -c) could append to a partial
+            # file left by a different URL, or by the same URL before it changed.
+            if os.path.exists(part):
+                os.remove(part)
+            with timed(f"download {m['file']} (wget, single stream)", log):
+                rc = _run(["wget", "--progress=dot:giga", "-O", part, m["url"]], log)
+            problem = (f"wget exit code {rc}" if rc != 0
+                       else _download_problem(part, m["file"]))
+            if problem is None:
+                os.replace(part, fpath)      # the final name only ever gets a whole file
+                log("   · saved to Drive")
+            else:
+                log(f"   ✗ download failed: {problem}")
+                failed.append(m["file"])
+        except OSError as e:
+            log(f"   ✗ download failed: {e}")
+            failed.append(m["file"])
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
+    if failed:
+        log("✗ Models NOT ready — failed: " + ", ".join(failed))
+    else:
+        log("✔ Models ready.")
     timing_summary(log, note="models")
 
 # ---- cold-start pre-warm ----------------------------------------------------
@@ -1022,8 +1605,6 @@ PREWARM_SKIP_DIRS = {".git", "node_modules", ".github", ".ipynb_checkpoints"}
 # Its cost is network and pip (five registry JSONs plus a pip install at
 # prestartup, every boot) and no amount of pre-warming will touch it.
 PREWARM_PATHS = [CN_DIR, PY_DEPS]   # both: see the measured comparison above
-# A dict, not a bare bool, so `sync_packs` can clear it without a global statement.
-_PREWARM_DONE = {}
 
 def prewarm_drive(paths, log, workers=PREWARM_WORKERS, timeout=PREWARM_TIMEOUT_S):
     """Read every import-relevant file under `paths` once, concurrently, so the
@@ -1133,12 +1714,17 @@ def prewarm_drive(paths, log, workers=PREWARM_WORKERS, timeout=PREWARM_TIMEOUT_S
         pool.shutdown(wait=False)
         return totals
     t0 = time.monotonic()
-    for root in roots:
-        if stop.is_set():
-            log(f"   \u00b7 {os.path.basename(root.rstrip('/'))}: skipped, out of budget")
-            continue
-        warm_root(root)
-    pool.shutdown(wait=False)
+    try:
+        for root in roots:
+            if stop.is_set():
+                log(f"   \u00b7 {os.path.basename(root.rstrip('/'))}: skipped, out of budget")
+                continue
+            warm_root(root)
+    except BaseException:
+        stop.set()              # interrupted: let the queued reads fall through
+        raise
+    finally:
+        pool.shutdown(wait=False)
     dt = max(time.monotonic() - t0, 1e-6)
     if totals["timed_out"]:
         log(f"   \u26a0 pre-warm hit its {timeout}s cap \u2014 launching with what is cached. "
@@ -1150,7 +1736,11 @@ def prewarm_drive(paths, log, workers=PREWARM_WORKERS, timeout=PREWARM_TIMEOUT_S
 
 # ---- 05 Launch & tunnel -----------------------------------------------------
 COMFY_PROC = None
-TUNNEL = None
+# The tunnel handle survives a re-run of this cell, so it can still be closed --
+# otherwise an old tunnel would stay open with nothing able to reach it.
+TUNNEL = globals().get("TUNNEL")
+TUNNEL_PROTECTED = globals().get("TUNNEL_PROTECTED", False)
+TUNNEL_HAS_TOKEN = globals().get("TUNNEL_HAS_TOKEN", False)
 
 def comfy_running():
     return COMFY_PROC is not None and COMFY_PROC.poll() is None
@@ -1214,27 +1804,60 @@ def _kill_orphan_comfy(log):
     log("   · :8188 free" if freed else "   ⚠ :8188 still bound after SIGKILL")
     return freed
 
-def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=False):
+def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=False,
+                 keep_alive=False, auth_user=None):
     """Start ComfyUI and wait (SYNCHRONOUSLY) until :8188 answers, then open the
     tunnel. Synchronous on purpose: in Colab, log lines only stream to the browser
     during blocking main-thread execution — an asyncio/thread waiter would run
     outside that context and the live log would freeze. Cost: the panel is busy for
-    the duration of the boot (can't click Stop mid-boot); that's the Colab trade-off,
-    and streaming the boot log is worth more here. 30-min deadline covers a cold
-    start of a big node set (~13 min); on timeout we leave it running (never lock
-    out Stop) rather than dropping to a dead 'error' state -- and a later Launch
-    will attach a tunnel to it (see `ensure_tunnel`) instead of needing a restart."""
-    global COMFY_PROC, TUNNEL
+    the duration of the boot; Runtime → Interrupt execution aborts it. 30-min
+    deadline covers a cold start of a big node set (~13 min); on timeout we leave it
+    running (never lock out Stop) -- and a later Launch will attach a tunnel to it
+    (see `ensure_tunnel`) instead of needing a restart.
+
+    `auth_user`: None = open tunnel; a string = password required (ensure_tunnel).
+    `keep_alive`: stay on the main thread afterwards (keep_alive_loop)."""
+    stage = {"at": "pre"}          # pre → boot → up: what an interrupt may kill
+    try:
+        _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned,
+                keep_alive, auth_user)
+    except KeyboardInterrupt:
+        if stage["at"] == "up" or (stage["at"] == "pre" and comfy_running()):
+            log("■ interrupted — ComfyUI is still running. Use Check status / Reconnect tunnel.")
+            set_status("running" if TUNNEL is not None else "no_tunnel")
+        else:
+            log("■ launch interrupted — stopping the half-started ComfyUI.")
+            _kill_comfy(log)
+            set_url(None)
+            set_status("stopped")
+    except Exception as e:
+        log(f"✗ launch failed: {redact(f'{type(e).__name__}: {e}')}")
+        set_status("error")
+
+def _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned,
+            keep_alive, auth_user):
+    global COMFY_PROC
     if comfy_running():
         log("Already running.")
         if _port_open(8188):
             # The whole point of the split above: attach a tunnel to the server
             # that is already up, rather than returning and stranding it.
-            ensure_tunnel(token, log, set_url)
-            set_status("running")
+            stage["at"] = "up"
+            ok = ensure_tunnel(token, log, set_url, auth_user)
+            set_status("running" if ok else "no_tunnel")
+            if keep_alive:
+                with open(LOG_PATH, errors="replace") as reader:
+                    reader.seek(0, os.SEEK_END)
+                    keep_alive_loop(reader, log, set_status, set_url)
         else:
             log("  (process alive but :8188 isn't answering yet — still booting)")
+            set_status("waiting")
         return
+    # Before anything slow (pre-warm takes minutes).
+    if not os.path.isfile(os.path.join(COMFY_PATH, "main.py")):
+        log(f"✗ ComfyUI is not installed at {COMFY_PATH} — run Bootstrap / Update "
+            "(01 · Environment) first.")
+        set_status("error"); return
     # Pre-flight: comfy_running() only sees OUR handle, so a server orphaned by a
     # previous Launch (or by re-running the backend cell) is invisible to it and would
     # make ComfyUI exit on "Port 8188 is already in use". Clear it before starting.
@@ -1244,18 +1867,20 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
             log("✗ cannot start: :8188 is still in use.")
             set_status("error"); return
     set_status("starting")
+    log("  (to abort: Runtime → Interrupt execution)")
     # Started BEFORE the pre-warm so the two overlap: network + local disk for
     # this, Drive FUSE for that. Collected just before ComfyUI starts, below.
     media_job = start_template_media_install(log)
     if PREWARM_ENABLED and not _PREWARM_DONE.get("done"):
         # Once per runtime: a second Launch finds the cache already warm, and
-        # re-reading gigabytes to prove it would be pure cost. `sync_packs` clears
-        # this so a newly added pack still gets warmed.
+        # re-reading gigabytes to prove it would be pure cost. `sync_packs` and any
+        # install into PY_DEPS clear this so new files still get warmed.
         log("▸ pre-warming Drive: " + ", ".join(
             os.path.basename(x.rstrip("/")) or x for x in PREWARM_PATHS) + "…")
         with timed("pre-warm Drive cache", log):
-            prewarm_drive(PREWARM_PATHS, log)
-        _PREWARM_DONE["done"] = True
+            stats = prewarm_drive(PREWARM_PATHS, log)
+        if not stats["timed_out"]:        # cut short → the next Launch continues it
+            _PREWARM_DONE["done"] = True
     # Must land before ComfyUI starts: the server freezes its template asset map
     # at startup, so anything installed after this point isn't served.
     finish_template_media_install(media_job, log)
@@ -1266,7 +1891,6 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
     # -u + PYTHONUNBUFFERED so ComfyUI flushes to the log file promptly.
     # No PYTHONPATH on purpose: ComfyUI picks up PY_DEPS via the .pth file, which
     # APPENDS it, so Colab's CUDA-matched base numpy/protobuf/torch win.
-    logf = open(LOG_PATH, "w")
     argv = [sys.executable, "-u", "main.py", "--listen", "0.0.0.0", "--port", "8188",
             "--cuda-device", "0", "--enable-cors-header", "*"]
     if frontend:
@@ -1293,16 +1917,18 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
         # for the whole ComfyUI process, so it stays an explicit opt-in.
         env["__NV_SIGNED_LOAD_CHECK"] = "none"
         log("   · NGX signed-load check DISABLED (RTX VSR / nvidia-vfx)")
-    COMFY_PROC = subprocess.Popen(
-        argv,
-        cwd=COMFY_PATH, stdout=logf, stderr=subprocess.STDOUT,
-        env=env,
-        start_new_session=True)   # own process group → Stop can kill it + any children cleanly
+    stage["at"] = "boot"
+    with open(LOG_PATH, "w") as logf:     # the child keeps its own copy of the handle
+        COMFY_PROC = subprocess.Popen(
+            argv,
+            cwd=COMFY_PATH, stdout=logf, stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True)   # own process group → Stop can kill it + any children cleanly
 
     ready = False
     deadline = time.time() + 1800          # 30-min cap for a cold big-node-set boot
     next_check = 0.0
-    with open(LOG_PATH) as reader:
+    with open(LOG_PATH, errors="replace") as reader:
         while time.time() < deadline:
             line = reader.readline()
             if line:
@@ -1322,32 +1948,198 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
                 next_check = now + 2
                 if _port_open(8188):
                     ready = True; break
-    if not ready and _port_open(8188):
-        # It crossed the deadline while still coming up fine. One last look costs
-        # nothing and saves a 30-minute restart.
-        ready = True
-        log("  :8188 answered right at the deadline — continuing rather than giving up")
-    if not ready:
-        _TIMINGS.append(("ComfyUI boot (timed out at 30 min)", time.monotonic() - _boot_t0))
+        if not ready and _port_open(8188):
+            # It crossed the deadline while still coming up fine. One last look costs
+            # nothing and saves a 30-minute restart.
+            ready = True
+            log("  :8188 answered right at the deadline — continuing rather than giving up")
+        if not ready:
+            _TIMINGS.append(("ComfyUI boot (timed out at 30 min)", time.monotonic() - _boot_t0))
+            report_node_import_times(log)
+            timing_summary(log, note="launch-timeout")
+            log("⚠ :8188 not up after 30 min — leaving ComfyUI running (Stop enabled). "
+                "Check § Server log. If it comes up on its own, press Launch again: that "
+                "now attaches a tunnel to the running server instead of restarting it.")
+            set_status("waiting" if comfy_running() else "error")
+            return
+        stage["at"] = "up"
+        _boot_dt = time.monotonic() - _boot_t0
+        _TIMINGS.append(("ComfyUI boot → :8188 (imports nodes from Drive)", _boot_dt))
+        log(f"  server up on :8188  ⏱ {_fmt_dur(_boot_dt)}")
         report_node_import_times(log)
-        timing_summary(log, note="launch-timeout")
-        log("⚠ :8188 not up after 30 min — leaving ComfyUI running (Stop enabled). "
-            "Check § Server log. If it comes up on its own, press Launch again: that "
-            "now attaches a tunnel to the running server instead of restarting it.")
-        set_status("running" if comfy_running() else "error")
-        return
-    _boot_dt = time.monotonic() - _boot_t0
-    _TIMINGS.append(("ComfyUI boot → :8188 (imports nodes from Drive)", _boot_dt))
-    log(f"  server up on :8188  ⏱ {_fmt_dur(_boot_dt)}")
-    report_node_import_times(log)
 
-    ensure_tunnel(token, log, set_url)
-    timing_summary(log, note="launch")
-    set_status("running")
+        ok = ensure_tunnel(token, log, set_url, auth_user)
+        timing_summary(log, note="launch")
+        set_status("running" if ok else "no_tunnel")
+        if keep_alive:
+            keep_alive_loop(reader, log, set_status, set_url)
 
+# ---- keep-alive -------------------------------------------------------------
+# A runtime whose main thread is idle can be reclaimed by Colab even while
+# ComfyUI is serving. This keeps the thread doing real work for the live server:
+# streaming its log and watching it. It ends when ComfyUI exits or on an
+# interrupt; widget clicks can't be handled meanwhile.
+KEEPALIVE_POLL_S = 3
+KEEPALIVE_MAX_LINES = 40     # per poll; progress bars can write thousands
 
-def ensure_tunnel(token, log, set_url):
-    """Open a pinggy tunnel to :8188.
+def keep_alive_loop(reader, log, set_status, set_url):
+    log("▸ keep-alive ON — this panel's buttons can't respond until it ends. To end it: "
+        "Runtime → Interrupt execution (ComfyUI keeps running). Uses compute units while idle.")
+    partial, warned = "", False
+    try:
+        while True:
+            alive = comfy_running() if COMFY_PROC is not None else _port_open()
+            lines = (partial + reader.read()).split("\n")
+            partial = lines.pop()
+            if not alive and partial:
+                lines.append(partial)
+            if len(lines) > KEEPALIVE_MAX_LINES:
+                log(f"   … {len(lines) - KEEPALIVE_MAX_LINES} lines skipped (see § Server log)")
+                lines = lines[-KEEPALIVE_MAX_LINES:]
+            for line in lines:
+                log(line.rstrip())
+            getattr(log, "flush", lambda: None)()
+            if not alive:
+                log("✗ ComfyUI exited — keep-alive ended. See § Server log.")
+                set_url(None)
+                set_status("exited")
+                return
+            if not warned and tunnel_state() == "down":
+                warned = True
+                log("⚠ the tunnel is down — interrupt execution, then press Reconnect tunnel.")
+                set_status("no_tunnel")
+            time.sleep(KEEPALIVE_POLL_S)
+    except KeyboardInterrupt:
+        log("■ keep-alive ended — ComfyUI and the tunnel are still running.")
+        set_status("no_tunnel" if tunnel_state() in ("none", "down") else "running")
+
+# ---- status -----------------------------------------------------------------
+def tunnel_state():
+    """"none" (no handle) · "up" · "down" · "unknown" (the object doesn't say)."""
+    if TUNNEL is None:
+        return "none"
+    try:
+        if getattr(getattr(TUNNEL, "state", None), "name", None) in ("Stopped", "Ended"):
+            return "down"
+    except Exception:
+        pass
+    try:
+        active = TUNNEL.is_active()
+        if isinstance(active, int):          # bool included
+            return "up" if active else "down"
+    except Exception:
+        pass
+    return "unknown"
+
+def probe_status():
+    """(state, one-line detail), measured now. Widgets only repaint from the main
+    thread, so nothing watches in the background: the panel calls this on each
+    interaction and from "Check status"."""
+    alive = comfy_running()
+    code = None if COMFY_PROC is None or alive else COMFY_PROC.poll()
+    port = _port_open()
+    tun = tunnel_state()
+    foreign = False
+    if port and not alive:
+        try:
+            foreign = not _orphan_comfy_pids()
+        except OSError:
+            pass                             # no /proc: can't tell
+    if alive:
+        proc = f"running (pid {COMFY_PROC.pid})"
+    elif port and not foreign:
+        proc = "running, but started before this cell was re-run"
+    elif code is not None:
+        proc = f"exited (code {code})"
+    else:
+        proc = "not running"
+    if foreign:
+        state = "error"
+        proc += ", and something else holds :8188"
+    elif port:
+        state = "no_tunnel" if tun in ("none", "down") else "running"
+    elif alive:
+        state = "waiting"
+    elif code is not None:
+        state = "exited"
+    else:
+        state = "stopped"
+    detail = (f"ComfyUI: {proc} · :8188 {'answering' if port else 'not answering'} · "
+              f"tunnel: {tun}")
+    return state, detail
+
+# ---- tunnel -----------------------------------------------------------------
+TUNNEL_SECRET = "COMFY_PASSWORD"      # name of the Colab Secret
+TUNNEL_CHECK_TRIES, TUNNEL_CHECK_WAIT_S, TUNNEL_CHECK_TIMEOUT_S = 4, 2, 8
+
+class TunnelRefused(Exception):
+    """A password was asked for and can't be guaranteed: no tunnel."""
+
+def _tunnel_credentials(user):
+    """{user: password} from the Colab Secret, or TunnelRefused saying how to fix it.
+    Main thread only (userdata asks the browser). The password is never stored."""
+    if not user or ":" in user:
+        raise TunnelRefused("the username must not be empty or contain ':' — fix it in the Launch section.")
+    try:
+        from google.colab import userdata
+        password = userdata.get(TUNNEL_SECRET)
+    except Exception as e:
+        kind = type(e).__name__
+        if "NotFound" in kind:
+            fix = f"add a secret named {TUNNEL_SECRET} under 🔑 Secrets in the left sidebar"
+        elif "Access" in kind:
+            fix = f"turn on 'Notebook access' for {TUNNEL_SECRET} under 🔑 Secrets"
+        else:
+            fix = "Colab Secrets could not be read; try again, or untick 'Require a password'"
+        raise TunnelRefused(f"couldn't read the password ({kind}): {fix}.") from None
+    if not isinstance(password, str) or not password.strip():
+        raise TunnelRefused(f"the secret {TUNNEL_SECRET} is empty — set a password in 🔑 Secrets.")
+    _remember_secret(password)
+    if ":" in password:
+        raise TunnelRefused(f"the password in {TUNNEL_SECRET} contains ':', which basic auth "
+                            "can't carry — change it.")
+    return {user: password}
+
+def _http_status(url, timeout):
+    """Status of one request with no credentials; redirects are not followed."""
+    import urllib.request, urllib.error
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(_NoRedirect)
+    request = urllib.request.Request(url, headers={"User-Agent": "tunnel-password-check"})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+def _https_url(urls):
+    urls = [urls] if isinstance(urls, str) else list(urls or [])
+    return next((u for u in urls if str(u).startswith("https://")), None)
+
+def _check_protected(url):
+    """None when the URL answers 401; otherwise why it can't be called protected."""
+    if not url:
+        return "the tunnel reported no https:// URL to check"
+    seen = "no answer"
+    for attempt in range(TUNNEL_CHECK_TRIES):
+        if attempt:
+            time.sleep(TUNNEL_CHECK_WAIT_S)
+        try:
+            status = _http_status(url, TUNNEL_CHECK_TIMEOUT_S)
+        except Exception as e:
+            seen = f"network error ({type(e).__name__})"
+            continue
+        if status == 401:
+            return None
+        if 200 <= status < 300:
+            return f"the URL answered {status} WITHOUT a password"
+        seen = f"HTTP {status}"
+    return f"the check was inconclusive ({seen}), so it can't be called protected"
+
+def ensure_tunnel(token, log, set_url, auth_user=None):
+    """Open a pinggy tunnel to :8188. True when one is open.
 
     Split out of `launch_comfy` so an ALREADY-RUNNING server can still be given
     one. It used to live inline, AFTER the readiness wait and after the early
@@ -1356,16 +2148,28 @@ def ensure_tunnel(token, log, set_url):
     left a perfectly good server on :8188 with no tunnel and no way to attach one.
     Pressing Launch just said "Already running." and returned, above this code.
     The only way out was Stop and another full boot.
+
+    With `auth_user` set this fails CLOSED: no password, a pinggy that rejects
+    basicauth, or a URL that doesn't answer 401 all end with no tunnel. ComfyUI
+    keeps running either way, so Reconnect tunnel is enough after fixing it.
     """
-    global TUNNEL
-    try:
-        import pinggy
-    except Exception:
-        log("  installing pinggy…")
-        _run(PIP + ["install", "pinggy"], log)
-        import pinggy
+    global TUNNEL, TUNNEL_PROTECTED, TUNNEL_HAS_TOKEN
+    _remember_secret(token, 6)
+    protect = auth_user is not None
     try:
         _kill_tunnel(log)          # close any leftover tunnel so the new one isn't rejected
+        set_url(None)
+        args = {"forwardto": "localhost:8188", "token": token or ""}
+        if protect:
+            args["basicauth"] = _tunnel_credentials(auth_user)
+        try:
+            import pinggy
+        except Exception:
+            log("  installing pinggy…")
+            _run(PIP + ["install", "pinggy"], log)
+            import pinggy
+        if protect:
+            getattr(pinggy, "disable_log", lambda: None)()   # keep the SDK from echoing config
         log("▸ opening pinggy tunnel…")
         # force=True is REQUIRED on Colab, not just nice-to-have: _kill_tunnel only knows
         # about TUNNEL in THIS runtime. When a runtime dies (timeout, crash, "Manage
@@ -1373,30 +2177,53 @@ def ensure_tunnel(token, log, set_url):
         # counts it as active — so the next Launch is refused with "A tunnel with the same
         # token (…) is already active". force tells pinggy to drop that stale tunnel first.
         # Safe here because one token serves one Colab session; it WOULD kick a tunnel
-        # using the same token elsewhere. Older pinggy builds lack the kwarg, so fall back.
+        # using the same token elsewhere. Older pinggy builds lack the kwarg, so fall back
+        # -- with the SAME other arguments, so a password is never dropped.
         try:
-            TUNNEL = pinggy.start_tunnel(forwardto="localhost:8188",
-                                         token=token or "", force=True)
+            TUNNEL = pinggy.start_tunnel(**args, force=True)
         except TypeError:
             log("  (pinggy build has no force= — retrying without it)")
-            TUNNEL = pinggy.start_tunnel(forwardto="localhost:8188", token=token or "")
+            TUNNEL = pinggy.start_tunnel(**args)
+        TUNNEL_PROTECTED, TUNNEL_HAS_TOKEN = protect, bool(token)
         urls = None
         for _ in range(20):                     # urls may populate a moment later
             urls = getattr(TUNNEL, "urls", None)
             if urls:
                 break
             time.sleep(0.5)
+        if protect:
+            log("  checking that the password is enforced…")
+            problem = _check_protected(_https_url(urls))
+            if problem:
+                raise TunnelRefused(f"{problem}. The tunnel was closed.")
+            log("✔ password enforced (the URL answers 401 without it).")
         if urls:
             log(f"✔ tunnel: {urls}")
             set_url(urls)
         else:
             log("⚠ tunnel started but reported no URL yet.")
+        return True
+    except TunnelRefused as e:
+        _kill_tunnel(log)
+        log(f"✗ no tunnel: {redact(e)}")
     except Exception as e:
-        log(f"✗ tunnel failed: {e}")
+        if protect:
+            _kill_tunnel(log)
+        log(redact(f"✗ tunnel failed: {e}"))
+        if protect and isinstance(e, TypeError):
+            log("  → this pinggy build does not accept basicauth, so no tunnel was opened. "
+                "Run `pip install -U pinggy` in a new cell (then restart the runtime), or "
+                "untick 'Require a password'.")
         if "already active" in str(e):
             log("  → a stale tunnel still holds this token. Close it under Active Tunnels "
                 "at https://dashboard.pinggy.io, or clear the token field to get a free "
                 "random URL for this session.")
+    except BaseException:
+        if protect:
+            _kill_tunnel(log)      # interrupted before the check finished
+        raise
+    log("  ComfyUI is still running — fix the above, then press Reconnect tunnel.")
+    return False
 
 def _kill_tunnel(log):
     global TUNNEL
@@ -1410,7 +2237,7 @@ def _kill_tunnel(log):
             try:
                 fn(); log(f"  tunnel.{m}() ✔"); done = True
             except Exception as e:
-                log(f"  tunnel.{m}() error: {e}")
+                log(redact(f"  tunnel.{m}() error: {e}"))
     if not done:
         log("  ⚠ no stop/close method found on tunnel object")
     TUNNEL = None
@@ -1432,8 +2259,21 @@ def _kill_comfy(log):
 
 def stop_comfy(log, set_status, set_url):
     _kill_tunnel(log)                           # tunnel first, so it can't outlive the server
+    mine = comfy_running()
     _kill_comfy(log)
     set_url(None)
+    for _ in range(10 if mine else 0):          # give our own server a moment to let go
+        if not _port_open():
+            break
+        time.sleep(0.5)
+    # A server this runtime lost its handle on (backend cell re-run) is still up.
+    try:
+        freed = not _port_open() or _kill_orphan_comfy(log)
+    except OSError:
+        freed = False
+    if not freed:
+        log("✗ :8188 is still in use.")
+        set_status("error"); return
     set_status("stopped")
     log("■ stopped.")
 
@@ -1441,7 +2281,7 @@ def stop_comfy(log, set_status, set_url):
 def tail_log(n=40):
     if not os.path.exists(LOG_PATH):
         return "(no log yet)"
-    with open(LOG_PATH) as f:
+    with open(LOG_PATH, errors="replace") as f:
         return "".join(f.readlines()[-n:]) or "(empty)"
 
 print("Backend ready. Run the control panel cell below. ⬇️")
@@ -1453,6 +2293,7 @@ print("Backend ready. Run the control panel cell below. ⬇️")
 
 Sections inside this cell:
 
+- `one long job at a time`
 - `01 Environment`
 - `02 Node packs`
 - `03 Extra pip`
@@ -1468,22 +2309,37 @@ import ipywidgets as widgets
 from IPython.display import display
 
 cfg = load_config()
-_guard = {"on": False}   # re-entrancy guard for select-all observers
+_guard = {"on": False, "reset": False}   # re-entrancy guards for observers
+
+# Made here, shown in 07 · Config: ui_save() writes to both, from any section.
+cfg_view  = widgets.Textarea(value=masked_config_json(cfg),
+                             layout={"width": "100%", "height": "240px"}, disabled=True)
+saved_tag = widgets.HTML("")
+
+def _show_saved(ok):
+    color, text = ("#4ade80", "saved ✓") if ok else ("#f87171", "NOT saved — see the warning at the top")
+    saved_tag.value = f"<span style='color:{color};font-family:monospace'>{text}</span>"
 
 def ui_save():
-    save_config(cfg)
-    cfg_view.value = json.dumps(cfg, indent=2)
-    saved_tag.value = "<span style='color:#4ade80;font-family:monospace'>saved ✓</span>"
+    if _guard["reset"]:
+        return                       # _reset writes once, when everything is in place
+    try:
+        ok = save_config(cfg)
+    except OSError as e:
+        ok = False
+        print("⚠ config save failed:", e)
+    cfg_view.value = masked_config_json(cfg)
+    _show_saved(ok)
 
 import html as _html, time as _time, re as _re
 
 _ANSI = _re.compile(r"\x1b\[[0-9;]*[A-Za-z]")   # strip terminal color/escape codes
 
 class LogBox:
-    """A live log console backed by an HTML widget. Updating .value syncs
-    reliably from background threads in Colab (unlike ipywidgets.Output, which
-    silently drops thread output). Newest line stays pinned to the bottom via a
-    column-reverse flex container. Call it like a function: log('some line')."""
+    """A live log console backed by an HTML widget. It only repaints for updates
+    made on the main thread (see bg), which is where everything here runs. Newest
+    line stays pinned to the bottom via a column-reverse flex container. Call it
+    like a function: log('some line'). Secrets are masked on the way in."""
     def __init__(self, max_lines=500):
         self.w = widgets.HTML(layout=widgets.Layout(width="100%"))
         self.buf, self.max, self._last = [], max_lines, 0.0
@@ -1502,7 +2358,7 @@ class LogBox:
                        for t, c in reversed(self.buf))   # newest first → shows at bottom
         self.w.value = f"<div class='cc-log'>{rows}</div>"
     def __call__(self, msg=""):
-        s = _ANSI.sub("", str(msg))            # drop ANSI color codes (the [32m…[0m noise)
+        s = redact(_ANSI.sub("", str(msg)))    # drop ANSI color codes (the [32m…[0m noise)
         self.buf.append((_html.escape(s), self._cls(s)))
         if len(self.buf) > self.max:
             self.buf = self.buf[-self.max:]
@@ -1517,20 +2373,54 @@ class LogBox:
         self._last = _time.time()
         self._render()
 
-def bg(btn, busy_label, fn):
+# ---- one long job at a time -------------------------------------------------
+# While the main thread is busy no click can be handled: it queues and fires
+# afterwards. So buttons are disabled for the duration, and a click on Launch /
+# Stop / Restart / Reconnect / Reset that lands the instant a job ends is taken
+# to be a queued one and ignored.
+STALE_CLICK_S = 1.0
+_busy = {"on": False, "ended": float("-inf")}
+
+def _stale_click(log):
+    if _time.monotonic() - _busy["ended"] >= STALE_CLICK_S:
+        return False
+    log("⚠ ignored a click made while the panel was busy — press again if you meant it.")
+    return True
+
+def _lock_panel():
+    _busy["on"] = True
+    for b in (env_btn, packs_btn, reqs_btn, pip_btn, models_btn, launch_btn, restart_btn,
+              stop_btn, check_btn, reconnect_btn, cfg_reset):
+        b.disabled = True
+
+def _unlock_panel():
+    _busy["on"], _busy["ended"] = False, _time.monotonic()
+    for b in (env_btn, packs_btn, reqs_btn, pip_btn, models_btn, check_btn, cfg_reset):
+        b.disabled = False
+    # A launch that ended in "error" stays shown as one until the next interaction.
+    if _shown["state"] == "error":
+        set_status("error")
+    else:
+        refresh_status()
+
+def bg(btn, busy_label, fn, log):
     """Run fn synchronously on the main kernel thread. This is deliberate:
     in Colab, widget .value updates only flush to the browser when they happen
     on the main thread — updates from a background thread queue up and never
     render until the next interaction. So logs would appear frozen. Running
     here keeps the panel busy during the action, but the log streams live."""
     old = btn.description
-    btn.disabled, btn.description = True, busy_label
+    _lock_panel()
+    btn.description = busy_label
     try:
         fn()
+    except KeyboardInterrupt:
+        log("■ interrupted.")
     except Exception as e:
-        print("error:", e)
+        log(f"✗ {type(e).__name__}: {e}")
     finally:
-        btn.disabled, btn.description = False, old
+        btn.description = old
+        _unlock_panel()
 
 # ---------- 01 Environment ----------
 comfy_src = widgets.RadioButtons(
@@ -1562,7 +2452,8 @@ def _env_force_change(c): cfg["settings"]["env_force_reqs"] = c["new"]; ui_save(
 env_force.observe(_env_force_change, names="value")
 env_btn.on_click(lambda _: bg(env_btn, "Bootstrapping…",
                               lambda: (env_log.clear(),
-                                       bootstrap_env(env_force.value, env_log, _wanted_ref()))))
+                                       bootstrap_env(env_force.value, env_log, _wanted_ref())),
+                              env_log))
 sec_env = widgets.VBox([
     widgets.HTML("<b>Clone/pull ComfyUI, install its requirements, symlink Drive, install Manager.</b>"),
     widgets.HBox([comfy_src, comfy_ref]),
@@ -1654,16 +2545,24 @@ packs_all.observe(on_all, names="value")
 def on_pack_add(_):
     v = packs_custom.value.strip()
     if not v: return
-    name = v.rstrip("/").replace(".git", "").split("/")[-1]
-    if not name: return
+    name = v.rstrip("/")
+    if name.endswith(".git"):          # the suffix only: ".github" repos keep their name
+        name = name[:-4]
+    name = name.rstrip("/").split("/")[-1]
+    if not name or name in (".", ".."): return
+    if any(p["name"].casefold() == name.casefold() for p in cfg["node_packs"]):
+        packs_log(f"⚠ a pack named {name} is already in the list — not added.")
+        return
     cfg["node_packs"].append({"name": name, "url": v, "enabled": True, "custom": True})
     packs_custom.value = ""; ui_save(); build_packs()
 packs_add.on_click(on_pack_add)
 packs_btn.on_click(lambda _: bg(packs_btn, "Syncing…",
-                                lambda: (packs_log.clear(), sync_packs(cfg, packs_log))))
+                                lambda: (packs_log.clear(), sync_packs(cfg, packs_log)),
+                                packs_log))
 reqs_btn.on_click(lambda _: bg(reqs_btn, "Installing…",
                                lambda: (packs_log.clear(),
-                                        install_all_reqs(cfg, packs_log, force=reqs_force.value))))
+                                        install_all_reqs(cfg, packs_log, force=reqs_force.value)),
+                               packs_log))
 sec_packs = widgets.VBox([
     packs_mode, packs_all, packs_box,
     widgets.HBox([packs_custom, packs_add]),
@@ -1678,7 +2577,8 @@ def _pip_change(c): cfg["extra_pip"] = c["new"]; ui_save()
 pip_text.observe(_pip_change, names="value")
 pip_btn.on_click(lambda _: bg(pip_btn, "Installing…",
                               lambda: (pip_log.clear(),
-                                       install_extra_pip(pip_text.value, pip_log, force=pip_force.value))))
+                                       install_extra_pip(pip_text.value, pip_log, force=pip_force.value)),
+                              pip_log))
 sec_pip = widgets.VBox([widgets.HTML("<b>Free-form pip install → Drive deps (persists). "
                                      "Only missing packages install unless Force.</b>"),
                         pip_text, widgets.HBox([pip_btn, pip_force]), pip_log.w])
@@ -1708,12 +2608,13 @@ def build_models():
     for folder, items in groups.items():
         blocks.append(widgets.HTML(f"<code style='color:#888'>{folder}</code>"))
         for i, m in items:
-            present = model_present(m)
+            state = model_state(m)
+            present = state == "present"
             cb = widgets.Checkbox(value=(False if present else m.get("enabled", True)),
                                   description=m["file"], indent=False, disabled=present,
                                   layout={"flex": "1", "min_width": "0", "margin": "0"})
-            tag = widgets.HTML(("<span style='color:#4ade80'>present</span>" if present
-                                else "<span style='color:#fbbf24'>missing</span>"),
+            color = {"present": "#4ade80", "missing": "#fbbf24", "broken": "#f87171"}[state]
+            tag = widgets.HTML(f"<span style='color:{color}'>{state}</span>",
                                layout={"width": "70px"})
             rm = widgets.Button(description="✕", tooltip="remove",
                                 layout={"width": "28px", "height": "28px"})
@@ -1752,7 +2653,7 @@ def _models_run():
     models_log.clear()
     download_models(cfg, models_log)
     build_models()   # refresh present/missing tags
-models_btn.on_click(lambda _: bg(models_btn, "Downloading…", _models_run))
+models_btn.on_click(lambda _: bg(models_btn, "Downloading…", _models_run, models_log))
 sec_models = widgets.VBox([
     models_all, models_box,
     widgets.HBox([model_folder, model_file]),
@@ -1771,34 +2672,116 @@ status_html = widgets.HTML()
 url_html    = widgets.HTML("<i style='color:#888'>tunnel URL appears here once running…</i>")
 launch_log  = LogBox()
 
+check_btn     = widgets.Button(description="Check status", icon="search")
+reconnect_btn = widgets.Button(description="Reconnect tunnel", icon="plug", disabled=True)
+detail_html   = widgets.HTML()
+
+keep_on = widgets.Checkbox(value=cfg["settings"].get("keep_alive", False),
+                           description="Keep Colab active while ComfyUI runs", indent=False,
+                           layout={"width": "360px"})
+keep_note = widgets.HTML(
+    "<small>Applies at the next Launch / Restart. While it is active <b>the buttons in this "
+    "panel cannot respond</b>; to stop it use <b>Runtime → Interrupt execution</b> (ComfyUI "
+    "and the tunnel keep running). The runtime uses compute units even while idle.</small>")
+
+pw_on = widgets.Checkbox(value=cfg["settings"].get("require_password", False),
+                         description="Require a password", indent=False,
+                         layout={"width": "200px"})
+pw_user = widgets.Text(value=cfg["settings"].get("tunnel_user", "comfy"), description="Username:",
+                       style={"description_width": "initial"}, layout={"width": "240px"})
+pw_help = widgets.HTML(
+    "<span class='cc-help' onclick=\"this.classList.toggle('open')\">&#9432;"
+    "<span class='cc-pop'>"
+    "Puts basic auth on the pinggy tunnel. The password is read from a Colab Secret when "
+    "the tunnel is opened; it is never saved or shown here.<br><br>"
+    "1. Open <b>🔑 Secrets</b> in the left sidebar.<br>"
+    "2. Add <code>COMFY_PASSWORD</code> (no <code>:</code> in it or in the username).<br>"
+    "3. Turn on <b>Notebook access</b> for it.<br>"
+    "4. Tick the box, then <b>Launch</b> or <b>Reconnect tunnel</b>.<br><br>"
+    "The launcher checks that the URL answers 401 without the password. If it can't, "
+    "no tunnel is left open."
+    "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
+
 def _token_change(c):
     if pinggy_remember.value:
         cfg["tunnel"]["pinggy_token"] = c["new"]; ui_save()
+    refresh_status()
 pinggy_token.observe(_token_change, names="value")
 def _remember_change(c):
     cfg["tunnel"]["remember_token"] = c["new"]
     cfg["tunnel"]["pinggy_token"] = pinggy_token.value if c["new"] else ""
     ui_save()
+    refresh_status()
 pinggy_remember.observe(_remember_change, names="value")
 
+def _keep_change(c):
+    cfg["settings"]["keep_alive"] = c["new"]; ui_save(); refresh_status()
+keep_on.observe(_keep_change, names="value")
+
+def _password_setting(key, value):
+    cfg["settings"][key] = value
+    ui_save()
+    if TUNNEL is not None and not _guard["reset"]:
+        pw_note.value = ("<small style='color:#fbbf24'>⚠ Password settings apply only after "
+                         "<b>Reconnect tunnel</b> — the open tunnel is unchanged.</small>")
+    refresh_status()
+pw_note = widgets.HTML("")        # "applies after reconnecting"
+pw_on.observe(lambda c: _password_setting("require_password", c["new"]), names="value")
+pw_user.observe(lambda c: _password_setting("tunnel_user", c["new"].strip()), names="value")
+
+def _wanted_auth():
+    """None = no password asked for. A string (even "") = the tunnel must have one."""
+    return pw_user.value.strip() if pw_on.value else None
+
 _STATUS = {"stopped": ("#8b95a5", "STOPPED"), "starting": ("#fbbf24", "STARTING"),
-           "running": ("#4ade80", "RUNNING"), "error": ("#f87171", "ERROR")}
+           "running": ("#4ade80", "RUNNING"), "error": ("#f87171", "ERROR"),
+           "no_tunnel": ("#fbbf24", "RUNNING · NO TUNNEL"),
+           "waiting": ("#fbbf24", "NOT ANSWERING"), "exited": ("#f87171", "COMFYUI EXITED")}
+_shown = {"state": "stopped"}
+
 def set_status(state):
     color, label = _STATUS[state]
+    _shown["state"] = state
     status_html.value = (
         f"<span style='font-family:ui-monospace,Menlo,monospace;font-size:12px;font-weight:700;"
         f"color:{color};border:1px solid {color}66;background:{color}14;"
         f"padding:5px 13px;border-radius:999px;letter-spacing:.03em'>● {label}</span>")
-    active = state in ("starting", "running")   # 'starting' can last 10+ min for big node sets
-    launch_btn.disabled = active
-    stop_btn.disabled = not active              # allow Stop mid-boot to abort a slow start
-    restart_btn.disabled = state != "running"
+    up = state in ("running", "no_tunnel")
+    leftover = state in ("error", "exited") and (comfy_running() or TUNNEL is not None)
+    launch_btn.disabled    = up or state == "starting"
+    stop_btn.disabled      = not (up or state == "waiting" or leftover)   # never mid-boot
+    restart_btn.disabled   = not (up or state == "waiting")
+    reconnect_btn.disabled = not up
+    if _busy["on"]:
+        detail_html.value = ""          # measured before this job: stale now
+        for b in (launch_btn, stop_btn, restart_btn, reconnect_btn):
+            b.disabled = True
+
+_NO_URL = "<i style='color:#888'>tunnel URL appears here once running…</i>"
+
 def set_url(urls):
-    if urls:
-        u = urls[0] if isinstance(urls, (list, tuple)) else urls
-        url_html.value = f"open → <a href='{u}' target='_blank'>{u}</a>"
-    else:
-        url_html.value = "<i style='color:#888'>tunnel URL appears here once running…</i>"
+    if not urls:
+        url_html.value = _NO_URL
+        return
+    u = _https_url(urls) or (urls[0] if isinstance(urls, (list, tuple)) else urls)
+    notes = []
+    if not TUNNEL_PROTECTED:
+        notes.append("no password: anyone with this link can use ComfyUI")
+    if not TUNNEL_HAS_TOKEN:
+        notes.append("no pinggy token: this link expires after about 60 minutes "
+                     "(Reconnect tunnel gives a new one)")
+    url_html.value = f"open → <a href='{u}' target='_blank'>{u}</a>" + "".join(
+        f"<br><small style='color:#fbbf24'>{n}</small>" for n in notes)
+
+def refresh_status():
+    """Measure and repaint. Nothing watches in the background (see probe_status)."""
+    state, detail = probe_status()
+    set_status(state)
+    detail_html.value = f"<small style='color:#888'>{detail}</small>"
+    if state == "running":
+        set_url(getattr(TUNNEL, "urls", None))
+    elif state != "waiting":
+        set_url(None)
 
 fe_on  = widgets.Checkbox(value=cfg["settings"].get("frontend_override", False),
                           description="Override frontend version", indent=False,
@@ -1853,14 +2836,16 @@ ngx_help = widgets.HTML(
     "Verified on L4 / driver 580.82.07 / nvidia-vfx 0.2.1.0 — <code>-14</code> "
     "without it, loads with it. Restart to apply."
     "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
-def _ngx_change(c): cfg["settings"]["ngx_unsigned_load"] = c["new"]; ui_save()
+def _ngx_change(c): cfg["settings"]["ngx_unsigned_load"] = c["new"]; ui_save(); refresh_status()
 ngx_on.observe(_ngx_change, names="value")
 
 def _fe_on_change(c):
     cfg["settings"]["frontend_override"] = c["new"]
     fe_ver.disabled = not c["new"]
     ui_save()
-def _fe_ver_change(c): cfg["settings"]["frontend_version"] = c["new"].strip(); ui_save()
+    refresh_status()
+def _fe_ver_change(c):
+    cfg["settings"]["frontend_version"] = c["new"].strip(); ui_save(); refresh_status()
 fe_on.observe(_fe_on_change, names="value")
 fe_ver.observe(_fe_ver_change, names="value")
 
@@ -1868,27 +2853,69 @@ def _wanted_frontend():
     """"" = use the ref's pinned comfyui-frontend-package · else owner/repo@version."""
     return fe_ver.value.strip() if fe_on.value else ""
 
-# launch/restart are NOT wrapped in bg(): launch_comfy returns immediately (the wait
-# runs as an async task), and set_status drives the button enable/disable states.
-def _do_launch(_):
-    launch_log.clear()
+# Launch / Restart / Reconnect run on the main thread like everything else, but
+# leave the button states to set_status rather than going through bg().
+def _launch_job(fn):
+    if _stale_click(launch_log):
+        return
+    _lock_panel()
+    try:
+        fn()
+    except KeyboardInterrupt:
+        launch_log("■ interrupted.")
+    except Exception as e:
+        launch_log(f"✗ {type(e).__name__}: {e}")
+        set_status("error")
+    finally:
+        _unlock_panel()
+
+def _start():
+    pw_note.value = ""
     launch_comfy(pinggy_token.value.strip(), launch_log, set_status, set_url,
-                 _wanted_frontend(), ngx_on.value)
+                 _wanted_frontend(), ngx_on.value, keep_on.value, _wanted_auth())
+
+def _do_launch(_):
+    _launch_job(lambda: (launch_log.clear(), _start()))
 launch_btn.on_click(_do_launch)
-stop_btn.on_click(lambda _: stop_comfy(launch_log, set_status, set_url))
-def _restart(_):
+
+def _stop(_):
+    _launch_job(lambda: stop_comfy(launch_log, set_status, set_url))
+stop_btn.on_click(_stop)
+
+def _restart_now():
     stop_comfy(launch_log, set_status, set_url)
     time.sleep(3)   # let port :8188 fully release before the new bind (blocking, like launch)
-    launch_comfy(pinggy_token.value.strip(), launch_log, set_status, set_url,
-                 _wanted_frontend(), ngx_on.value)
+    _start()
+def _restart(_):
+    _launch_job(_restart_now)
 restart_btn.on_click(_restart)
-set_status("running" if comfy_running() else "stopped")
+
+def _reconnect_now():
+    if not _port_open(8188):
+        launch_log("⚠ :8188 isn't answering — there is nothing to tunnel to.")
+        return
+    pw_note.value = ""
+    ensure_tunnel(pinggy_token.value.strip(), launch_log, set_url, _wanted_auth())
+def _reconnect(_):
+    _launch_job(_reconnect_now)
+reconnect_btn.on_click(_reconnect)
+
+def _check(_):
+    refresh_status()
+    launch_log("· checked: " + probe_status()[1])
+    launch_log.flush()
+check_btn.on_click(_check)
+
+refresh_status()     # also right after re-running this cell
 sec_launch = widgets.VBox([
     pinggy_token, pinggy_remember,
+    widgets.HBox([pw_on, pw_help, pw_user]), pw_note,
     widgets.HBox([fe_on, fe_help, fe_ver]),
     widgets.HBox([ngx_on, ngx_help]),
+    keep_on, keep_note,
     widgets.HBox([launch_btn, restart_btn, stop_btn]),
-    url_html, launch_log.w])
+    widgets.HBox([check_btn, reconnect_btn]),
+    detail_html, url_html, launch_log.w])
 
 # ---------- 06 Server log ----------
 server_log = LogBox(max_lines=5000)
@@ -1912,33 +2939,84 @@ log_refresh.on_click(_refresh_log)
 sec_logs = widgets.VBox([widgets.HBox([tail_n, log_refresh]), server_log.w])
 
 # ---------- 07 Config ----------
-cfg_view  = widgets.Textarea(value=json.dumps(cfg, indent=2),
-                             layout={"width": "100%", "height": "240px"}, disabled=True)
-saved_tag = widgets.HTML("")
-cfg_reset = widgets.Button(description="Reset to defaults", button_style="danger", icon="trash")
+cfg_reset  = widgets.Button(description="Reset to defaults", button_style="danger", icon="trash")
+cfg_cancel = widgets.Button(description="Cancel", layout={"display": "none"})
+reset_note = widgets.HTML("")
+_reset_armed = {"on": False}
+
+def _disarm(note=""):
+    _reset_armed["on"] = False
+    cfg_reset.description = "Reset to defaults"
+    cfg_cancel.layout.display = "none"
+    reset_note.value = note
+
+def _arm():
+    _reset_armed["on"] = True
+    cfg_reset.description = "Confirm reset"
+    cfg_cancel.layout.display = ""
+    warning = ("Every setting, pack and model entry goes back to the default and the pinggy "
+               "token is cleared. A backup (without the token) is made first.")
+    if pw_on.value:
+        warning += " <b>This also turns the tunnel password OFF.</b>"
+    reset_note.value = f"<small style='color:#fbbf24'>{warning}</small>"
+
+def _show_notices():
+    notice_html.value = "".join(
+        f"<div style='border:1px solid #f87171;color:#f87171;border-radius:8px;"
+        f"padding:8px 12px;margin:6px 0'>⚠ {_html.escape(n)}</div>" for n in CONFIG_NOTICES)
+
 def _reset(_):
     global cfg
-    if os.path.exists(CONFIG_PATH):
-        os.remove(CONFIG_PATH)
-    cfg = load_config(); save_config(cfg)
-    # re-sync every control from fresh cfg
-    packs_mode.value = cfg["settings"]["packs_update_mode"]
-    env_force.value  = cfg["settings"]["env_force_reqs"]
-    comfy_src.value  = cfg["settings"]["comfy_ref_mode"]
-    comfy_ref.value  = cfg["settings"]["comfy_ref"]
-    fe_on.value      = cfg["settings"]["frontend_override"]
-    fe_ver.value     = cfg["settings"]["frontend_version"]
-    ngx_on.value     = cfg["settings"].get("ngx_unsigned_load", False)
-    pip_text.value   = cfg["extra_pip"]
-    pinggy_remember.value = cfg["tunnel"]["remember_token"]
-    pinggy_token.value    = cfg["tunnel"].get("pinggy_token", "")
+    if _stale_click(lambda m: setattr(reset_note, "value", f"<small>{m}</small>")):
+        return
+    if not _reset_armed["on"]:
+        _arm()
+        return
+    try:
+        backup = backup_config_for_reset()
+    except OSError as e:
+        _disarm(f"<small style='color:#f87171'>Not reset: the backup failed ({_html.escape(str(e))}).</small>")
+        return
+    fresh = default_config()
+    _guard["reset"] = True       # observers still run, but nothing is saved yet
+    try:
+        packs_mode.value = fresh["settings"]["packs_update_mode"]
+        env_force.value  = fresh["settings"]["env_force_reqs"]
+        comfy_src.value  = fresh["settings"]["comfy_ref_mode"]
+        comfy_ref.value  = fresh["settings"]["comfy_ref"]
+        fe_on.value      = fresh["settings"]["frontend_override"]
+        fe_ver.value     = fresh["settings"]["frontend_version"]
+        ngx_on.value     = fresh["settings"]["ngx_unsigned_load"]
+        keep_on.value    = fresh["settings"]["keep_alive"]
+        pw_on.value      = fresh["settings"]["require_password"]
+        pw_user.value    = fresh["settings"]["tunnel_user"]
+        tail_n.value     = fresh["settings"]["tail_lines"]
+        pip_text.value   = fresh["extra_pip"]
+        pinggy_token.value    = ""      # before "remember", whose observer copies it back
+        pinggy_remember.value = fresh["tunnel"]["remember_token"]
+    finally:
+        _guard["reset"] = False
+    cfg = default_config()
+    _CONFIG_STATE["blocked"] = False    # whatever was there is now in the backup
+    CONFIG_NOTICES.clear()
+    _show_notices()
+    ui_save()
     build_packs(); build_models()
-    cfg_view.value = json.dumps(cfg, indent=2)
+    refresh_status()
+    note = "Reset done." + (f" Backup: <code>{_html.escape(backup)}</code>" if backup else "")
+    if TUNNEL is not None:
+        note += " The open tunnel is unchanged until you press Reconnect tunnel."
+    _disarm(f"<small style='color:#4ade80'>{note}</small>")
 cfg_reset.on_click(_reset)
+cfg_cancel.on_click(lambda _: _disarm())
+
+notice_html = widgets.HTML("")
+_show_notices()
 sec_cfg = widgets.VBox([
     widgets.HTML(f"<b>Auto-saved to</b> <code>{CONFIG_PATH}</code>"),
-    widgets.HBox([saved_tag, cfg_reset]), cfg_view,
-    widgets.HTML("<small>⚠ The Pinggy token is stored in this file on your Drive.</small>")])
+    widgets.HBox([saved_tag, cfg_reset, cfg_cancel]), reset_note, cfg_view,
+    widgets.HTML("<small>⚠ The Pinggy token is stored in this file on your Drive (masked in "
+                 "the view above).</small>")])
 
 # ---------- assemble ----------
 # Custom collapsible card. The header is an HTML widget with an inline onclick
@@ -1959,7 +3037,8 @@ def card(title, body, open=True):
 
 # tag buttons so the CSS can theme them
 for _b in (env_btn, packs_btn, pip_btn, models_btn, launch_btn): _b.add_class("cc-btn")
-for _b in (packs_add, model_add, log_refresh, restart_btn, reqs_btn): _b.add_class("cc-ghost")
+for _b in (packs_add, model_add, log_refresh, restart_btn, reqs_btn, check_btn, reconnect_btn,
+           cfg_cancel): _b.add_class("cc-ghost")
 for _b in (stop_btn, cfg_reset):                                 _b.add_class("cc-danger")
 
 build_packs()
@@ -2049,5 +3128,5 @@ panel.add_class("cc-panel")
 display(widgets.HTML(CSS),
         widgets.HTML("<h2 style='margin:6px 0;font-family:ui-monospace,Menlo,monospace;"
                      "font-weight:650;color:#e7ecf3'>🎛️ ComfyUI · Colab Control</h2>"),
-        status_html, panel)
+        notice_html, status_html, panel)
 ```
