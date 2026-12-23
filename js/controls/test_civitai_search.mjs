@@ -45,6 +45,8 @@ import {
   downloadWasAccepted,
   isActiveDownloadStatus,
   downloadProgressLabel,
+  formatSpeed,
+  formatTimeLeft,
   startDownloadJob,
   cancelActiveDownloadJob,
   _resetDownloadStateForTests,
@@ -3680,6 +3682,79 @@ test("resolveVersionView: carries the SELECTED version's own sha256 through (nul
   assert.equal(resolveVersionView(r, r.versions[1].version_id).sha256, "bb".repeat(32));
   delete r.versions[0].sha256;
   assert.equal(resolveVersionView(r, 1).sha256, null);
+});
+
+// =========================================================================
+// Download speed + time left
+// =========================================================================
+
+test("formatSpeed: 1024 base like formatFileSize; garbage and null are an empty string", () => {
+  assert.equal(formatSpeed(34.2 * 1024 * 1024), "34.2 MB/s");
+  assert.equal(formatSpeed(34.2 * 1024 * 1024, { compact: true }), "34 MB/s");
+  assert.equal(formatSpeed(1536), "1.5 KB/s");
+  assert.equal(formatSpeed(512), "512 B/s");
+  assert.equal(formatSpeed(0), "0 B/s", "a stalled transfer is a real measurement");
+  for (const bad of [null, undefined, NaN, Infinity, -1, "5", {}]) {
+    assert.equal(formatSpeed(bad), "", String(bad));
+  }
+});
+
+test("formatTimeLeft: seconds, minutes, hours; garbage and null are an empty string", () => {
+  assert.equal(formatTimeLeft(0), "<1m left");
+  assert.equal(formatTimeLeft(59), "<1m left");
+  assert.equal(formatTimeLeft(130), "2m 10s left");
+  assert.equal(formatTimeLeft(130, { compact: true }), "2m left");
+  assert.equal(formatTimeLeft(120), "2m left");
+  assert.equal(formatTimeLeft(3900), "1h 5m left");
+  assert.equal(formatTimeLeft(7200), "2h left");
+  for (const bad of [null, undefined, NaN, Infinity, -3, "12"]) {
+    assert.equal(formatTimeLeft(bad), "", String(bad));
+  }
+});
+
+test("downloadProgressLabel: adds speed and time left only when known", () => {
+  const job = { status: "downloading", bytes: 42, total: 100, speed_bps: 34 * 1024 * 1024, eta_s: 130 };
+  assert.equal(downloadProgressLabel(job), "42% · 34 MB/s · 2m left");
+  assert.equal(downloadProgressLabel({ ...job, eta_s: null }), "42% · 34 MB/s");
+  assert.equal(downloadProgressLabel({ ...job, speed_bps: null }), "42%");
+  assert.equal(downloadProgressLabel({ ...job, speed_bps: undefined, eta_s: undefined }), "42%");
+  assert.equal(downloadProgressLabel({ ...job, total: null, eta_s: null }), "… · 34 MB/s");
+  assert.equal(downloadProgressLabel({ ...job, status: "queued" }), "queued");
+});
+
+await asyncTest("a poll tick carries speed_bps/eta_s onto the job and patches the card's label in place", async () => {
+  _resetDownloadStateForTests();
+  const result = makeMultiVersionSearchResult({ modelId: 77, name: "Speedy" });
+  let progress = { reason: "ok", status: "downloading", bytes: 10, total: 100, message: "", speed_bps: null, eta_s: null };
+  stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes("/search")) {
+      return jsonResponse({ reason: "ok", message: "", results: [result], next_cursor: null, public_only: false });
+    }
+    if (u.includes("/download/start")) {
+      return jsonResponse({ reason: "started", message: "", job_id: "job-speed" });
+    }
+    return jsonResponse(progress);
+  });
+  try {
+    const doc = makeDocStub();
+    const anchor = doc.createElement("button");
+    const handle = openCivitaiSearch({ ctx: { doc, getCanvasEl: () => null }, anchorEl: anchor, kind: "loras", pollIntervalMs: 5 });
+    await settle();
+    findAll(handle.overlay, "wtn-cs-action").find((e) => e.textContent === "↓ Download").dispatch("click", { stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 30));
+    const card = findAll(handle.overlay, "wtn-cs-card")[0];
+    const label = findAll(card, "wtn-cs-sub").find((e) => e.textContent === "10%");
+    assert.ok(label, "the card shows a bare percentage while the speed is unknown");
+    progress = { ...progress, bytes: 42, speed_bps: 34 * 1024 * 1024, eta_s: 130 };
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(findAll(handle.overlay, "wtn-cs-card")[0], card, "the card was not rebuilt");
+    assert.equal(label.textContent, "42% · 34 MB/s · 2m left", "the same label node was written to");
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
 });
 
 console.log(`\n${count - failures}/${count} passed`);

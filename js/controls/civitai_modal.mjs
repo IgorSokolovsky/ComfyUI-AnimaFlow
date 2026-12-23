@@ -147,6 +147,8 @@ import {
   patchProgress,
   patchOrRenderOnce,
   downloadProgressLabel,
+  formatSpeed,
+  formatTimeLeft,
   subscribeDownloadState,
   getDownloadStateForKey,
   getActiveDownloadStates,
@@ -587,6 +589,23 @@ function _num(v) {
   return Number.isFinite(v) ? v : 0;
 }
 
+/** `"Waiting on network 95% · writing to disk 5%"` from a finished job's
+ * timing, or `""` when the server didn't send it. The final rename counts as
+ * disk. */
+function downloadSplitText(job) {
+  const read = job.read_s;
+  const write = job.write_s;
+  if (!Number.isFinite(read) || !Number.isFinite(write) || read < 0 || write < 0) {
+    return "";
+  }
+  const disk = write + (Number.isFinite(job.finalize_s) && job.finalize_s > 0 ? job.finalize_s : 0);
+  if (read + disk <= 0) {
+    return "";
+  }
+  const network = Math.round((read / (read + disk)) * 100);
+  return `Waiting on network ${network}% · writing to disk ${100 - network}%`;
+}
+
 /**
  * One job (as `download/jobs` returns it) as a flat row view-model. Never
  * throws on a garbage job: a missing/odd `status` becomes `"unknown"` with an
@@ -612,6 +631,16 @@ export function downloadJobRow(job) {
   } else if (status === "ok" && total) {
     progressText = formatFileSize(total);
   }
+  // Live speed + time left while downloading; the average afterwards. Both
+  // come out empty against a server that doesn't send the fields.
+  let rateText = "";
+  let rateTitle = "";
+  if (status === "downloading") {
+    rateText = [formatSpeed(j.speed_bps), formatTimeLeft(j.eta_s)].filter(Boolean).join(" · ");
+  } else if (status === "ok" && j.avg_bps > 0 && formatSpeed(j.avg_bps)) {
+    rateText = `avg ${formatSpeed(j.avg_bps)}`;
+    rateTitle = downloadSplitText(j);
+  }
   const serverMessage = typeof j.message === "string" ? j.message : "";
   const message = active ? "" : serverMessage || downloadTerminalMessage(status, j);
   return {
@@ -628,6 +657,8 @@ export function downloadJobRow(job) {
     retryable: status === "error" || status === "cancelled",
     pct,
     progressText,
+    rateText,
+    rateTitle,
     message,
     _sort: { created: _num(j.created_at), started: _num(j.started_at), finished: _num(j.finished_at) },
   };
@@ -776,6 +807,9 @@ const CSS = `
 .wtn-cm-bad { color: var(--wtn-bad, ${TOKENS.bad}); font-size: 12px; }
 .wtn-cm-info { color: var(--wtn-ink-dim, ${TOKENS.inkDim}); font-size: 12px; }
 .wtn-cm-active { display: flex; align-items: center; gap: 8px; font-size: 12px; padding-top: 4px; }
+.wtn-cm-active-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtn-cm-active-rate { flex: none; white-space: nowrap; }
+.wtn-cm-active .wtn-cm-action-cancel { flex: none; }
 .wtn-cm-bar { position: relative; flex: 1 1 auto; height: 6px; background: var(--wtn-surface, ${TOKENS.surface}); border-radius: 4px; overflow: hidden; min-width: 60px; }
 .wtn-cm-bar i { position: absolute; inset: 0; width: 0; background: var(--wtn-accent, ${TOKENS.accent}); display: block; }
 
@@ -896,6 +930,10 @@ ${THUMB_SKELETON_CSS}
 .wtn-cm-action-gated { background: var(--wtn-warn, ${TOKENS.warn}); color: #201400; }
 .wtn-cm-action-cancel { background: transparent; border-color: rgba(248,113,113,.4); color: var(--wtn-bad, ${TOKENS.bad}); }
 .wtn-cm-actioncol-row { display: flex; align-items: center; gap: 8px; }
+.wtn-cm-actioncol-row .wtn-cm-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtn-cm-actioncol-row .wtn-cm-action-cancel { flex: none; }
+.wtn-cm-actioncol-stack { flex-direction: column; align-items: stretch; gap: 4px; }
+.wtn-cm-actioncol-stack .wtn-cm-sub { text-align: center; }
 /* Owner-reported, with a screenshot (2026-08-01): in the detail view's fixed
    top bar ("← back to results" / the version select / this action), this
    button read shorter than the version \`<select>\` beside it -- same class
@@ -970,6 +1008,8 @@ ${THUMB_SKELETON_CSS}
 .wtn-cm-dl-status-error { color: var(--wtn-bad, ${TOKENS.bad}); }
 .wtn-cm-dl-status-queued { color: var(--wtn-warn, ${TOKENS.warn}); }
 .wtn-cm-dl-progress { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); }
+.wtn-cm-dl-rate { white-space: nowrap; }
+.wtn-cm-dl-rate[title] { cursor: help; }
 .wtn-cm-dl-msg { font-size: 12px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); white-space: normal; overflow-wrap: anywhere; user-select: text; }
 .wtn-cm-dl-msg-warn { color: var(--wtn-warn, ${TOKENS.warn}); }
 .wtn-cm-dl-hint { font-size: 11.5px; color: var(--wtn-ink-faint, ${TOKENS.inkFaint}); margin-top: 6px; line-height: 1.4; }
@@ -2062,8 +2102,9 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
         continue;
       }
       const row = el(targetDoc, "div", "wtn-cm-active");
-      const label = el(targetDoc, "span");
+      const label = el(targetDoc, "span", "wtn-cm-active-name");
       label.textContent = `${job.status === "queued" ? "Queued" : "Downloading"} ${job.filename || "…"}`;
+      label.title = job.filename || "";
       row.appendChild(label);
       const pct = downloadPercent(job.bytes, job.total);
       const bar = el(targetDoc, "div", "wtn-cm-bar");
@@ -2071,7 +2112,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       fill.style.width = `${pct == null ? 0 : pct}%`;
       bar.appendChild(fill);
       row.appendChild(bar);
-      const pctLabel = el(targetDoc, "span");
+      const pctLabel = el(targetDoc, "span", "wtn-cm-active-rate");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
       registerProgress(gridProgress, job.key, pctLabel, fill);
@@ -2214,7 +2255,8 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       badgeEl.textContent = "✓ installed"; // ✓ installed
       actionCol.appendChild(badgeEl);
     } else if (state === "downloading") {
-      const row = el(targetDoc, "div", "wtn-cm-actioncol-row");
+      // Stacked: the progress text needs the card's full width.
+      const row = el(targetDoc, "div", "wtn-cm-actioncol-row wtn-cm-actioncol-stack");
       const pctLabel = el(targetDoc, "span", "wtn-cm-sub");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
@@ -2906,7 +2948,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       retryNotices.delete(row.jobId);
     }
     card.appendChild(top);
-    if (row.pct !== null || row.progressText) {
+    if (row.pct !== null || row.progressText || row.rateText) {
       const progress = el(targetDoc, "div", "wtn-cm-dl-progress");
       if (row.pct !== null) {
         const bar = el(targetDoc, "div", "wtn-cm-bar");
@@ -2918,6 +2960,14 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       const text = el(targetDoc, "span");
       text.textContent = row.pct !== null ? `${row.progressText} (${row.pct}%)` : row.progressText;
       progress.appendChild(text);
+      if (row.rateText) {
+        const rate = el(targetDoc, "span", "wtn-cm-dl-rate");
+        rate.textContent = text.textContent ? `· ${row.rateText}` : row.rateText;
+        if (row.rateTitle) {
+          rate.title = row.rateTitle;
+        }
+        progress.appendChild(rate);
+      }
       card.appendChild(progress);
     }
     if (row.message) {

@@ -114,6 +114,7 @@ import {
 import {
   searchModels, startDownload, downloadProgress, cancelDownload, invalidateList, deleteModel, fetchModelDetail,
 } from "./civitai_api.mjs";
+import { formatFileSize } from "./model_picker.mjs";
 // §7c-ii's own VERTICAL info panel ("The detail view", built once, mounted
 // twice) -- a sibling of the ⓘ panel, opened by a result card click. See
 // `openModelDetailPanel`, below, and `model_detail_view.mjs`'s own top doc
@@ -299,7 +300,10 @@ const CSS = `
   border: 1px solid var(--wtn-accent-deep, ${TOKENS.accentDeep}); background: var(--wtn-console, ${TOKENS.console});
   margin-bottom: 7px;
 }
-.wtn-cs-active .wtn-cs-bar { flex: 1 1 auto; }
+.wtn-cs-active .wtn-cs-bar { flex: 1 1 auto; min-width: 40px; }
+/* The file name gives way, never the progress text or Cancel. */
+.wtn-cs-active-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtn-cs-active-rate { flex: none; white-space: nowrap; }
 
 .wtn-cs-list { display: flex; flex-direction: column; gap: 6px; min-height: 30px; }
 .wtn-cs-empty { padding: 14px 6px; color: var(--wtn-ink-dim, ${TOKENS.inkDim}); font-size: 12px; text-align: center; }
@@ -410,6 +414,7 @@ ${THUMB_SKELETON_CSS}
 /* The %/Cancel pair (downloading state) reads as one row stacked under the
    version select, not two independently-wrapping siblings. */
 .wtn-cs-actioncol-row { display: flex; align-items: center; gap: 4px; }
+.wtn-cs-actioncol-row .wtn-cs-action-cancel { flex: 1 0 auto; }
 /* The per-result version picker (docs task 2026-07-31; moved into
    \`.wtn-cs-actioncol\` above 2026-07-31) -- ONLY for a multi-version result.
    Re-tuned from the metarow's own 110px cap for its new, narrower home
@@ -643,15 +648,67 @@ export function patchOrRenderOnce(map, noTarget, job, render) {
   return true;
 }
 
-/** What a card/banner shows beside its bar for `job`: `"queued"` while it
- * waits for a slot, else the whole-number percentage, else `"…"` for an
- * unknown total. Never throws on a garbage job. */
+/** Transfer speed as `"34.2 MB/s"` (1024 base, like `formatFileSize`);
+ * `compact` rounds the way `formatFileSize` does (`"34 MB/s"`). `""` for
+ * anything that isn't a real, non-negative number -- including the server's
+ * `null` ("not known"), which must never read as 0. */
+export function formatSpeed(bps, { compact = false } = {}) {
+  if (typeof bps !== "number" || !Number.isFinite(bps) || bps < 0) {
+    return "";
+  }
+  if (compact || bps < 1024) {
+    return `${formatFileSize(bps)}/s`;
+  }
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bps / 1024;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i += 1;
+  }
+  return `${value.toFixed(1)} ${units[i]}/s`;
+}
+
+/** Seconds remaining as `"2m 10s left"` / `"1h 5m left"` / `"<1m left"`;
+ * `compact` drops the seconds. `""` for anything that isn't a real,
+ * non-negative number. */
+export function formatTimeLeft(seconds, { compact = false } = {}) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+    return "";
+  }
+  const total = Math.round(seconds);
+  if (total < 60) {
+    return "<1m left";
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  if (h) {
+    return m ? `${h}h ${m}m left` : `${h}h left`;
+  }
+  return compact || !sec ? `${m}m left` : `${m}m ${sec}s left`;
+}
+
+/** What a card/banner/detail panel shows for `job`: `"queued"` while it
+ * waits for a slot, else the whole-number percentage (`"…"` for an unknown
+ * total), followed by speed and time left when the server knows them --
+ * `"42% · 34 MB/s · 2m left"`. Compact on purpose: these sit in narrow
+ * columns. Never throws on a garbage job. */
 export function downloadProgressLabel(job) {
   if (job && job.status === "queued") {
     return "queued";
   }
   const pct = downloadPercent(job && job.bytes, job && job.total);
-  return pct == null ? "…" : `${pct}%`;
+  const parts = [pct == null ? "…" : `${pct}%`];
+  const speed = formatSpeed(job && job.speed_bps, { compact: true });
+  if (speed) {
+    parts.push(speed);
+    const left = formatTimeLeft(job.eta_s, { compact: true });
+    if (left) {
+      parts.push(left);
+    }
+  }
+  return parts.join(" · ");
 }
 
 /** Download progress as a whole-number 0-100 percentage, or `null` when
@@ -1306,7 +1363,10 @@ async function _pollLoop(jobId, pollIntervalMs) {
       _notify();
       return;
     }
-    const next = { ...job, status: resp.status, bytes: resp.bytes, total: resp.total, message: resp.message };
+    const next = {
+      ...job, status: resp.status, bytes: resp.bytes, total: resp.total, message: resp.message,
+      speed_bps: resp.speed_bps, eta_s: resp.eta_s,
+    };
     _jobs.set(jobId, next);
     _notify({ ...next });
     if (isActiveDownloadStatus(resp.status)) {
@@ -1741,8 +1801,9 @@ export function openCivitaiSearch({
         continue;
       }
       const row = el(doc, "div", "wtn-cs-active");
-      const label = el(doc, "span");
+      const label = el(doc, "span", "wtn-cs-active-name");
       label.textContent = `${job.status === "queued" ? "Queued" : "Downloading"} ${job.filename || "…"}`;
+      label.title = job.filename || "";
       row.appendChild(label);
       const pct = downloadPercent(job.bytes, job.total);
       const bar = el(doc, "div", "wtn-cs-bar");
@@ -1750,7 +1811,7 @@ export function openCivitaiSearch({
       fill.style.width = `${pct == null ? 0 : pct}%`;
       bar.appendChild(fill);
       row.appendChild(bar);
-      const pctLabel = el(doc, "span");
+      const pctLabel = el(doc, "span", "wtn-cs-active-rate");
       pctLabel.textContent = downloadProgressLabel(job);
       row.appendChild(pctLabel);
       registerProgress(listProgress, job.key, pctLabel, fill);
@@ -1849,6 +1910,12 @@ export function openCivitaiSearch({
       bar.appendChild(fill);
       meta.appendChild(bar);
       cardFill = fill;
+      // Under the bar, in the card's one wide column: "42% · 34 MB/s · 2m
+      // left" does not fit beside Cancel in the 100px action column.
+      const rate = el(doc, "div", "wtn-cs-sub");
+      rate.textContent = downloadProgressLabel(job);
+      meta.appendChild(rate);
+      registerProgress(listProgress, rKey, rate, fill);
     }
     const msg = cardMessages.get(rKey);
     // A version with no downloadable file at all (`pick_primary_file` was
@@ -1956,15 +2023,8 @@ export function openCivitaiSearch({
       });
       actionCol.appendChild(deleteBtn);
     } else if (state === "downloading") {
-      // The %/Cancel pair reads as ONE row stacked under the version select
-      // (task brief: "make sure that pair still reads sensibly stacked under
-      // a version select") -- `.wtn-cs-actioncol-row` (CSS, above) keeps them
-      // side-by-side rather than each wrapping onto its own line.
+      // Only Cancel here -- the progress text is in the meta column, above.
       const row = el(doc, "div", "wtn-cs-actioncol-row");
-      const pctLabel = el(doc, "span", "wtn-cs-sub");
-      pctLabel.textContent = downloadProgressLabel(job);
-      row.appendChild(pctLabel);
-      registerProgress(listProgress, rKey, pctLabel, cardFill);
       const cancelBtn = el(doc, "button", "wtn-cs-action wtn-cs-action-cancel");
       cancelBtn.type = "button";
       cancelBtn.textContent = "Cancel";

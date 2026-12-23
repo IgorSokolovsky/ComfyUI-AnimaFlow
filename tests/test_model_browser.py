@@ -27,6 +27,7 @@ import email.message
 import io
 import json
 import os
+import queue
 import socket
 import struct
 import sys
@@ -44,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.model_browser import api as mb_api
 from src.model_browser import (
     civitai_client, civitai_meili, civitai_parse, civitai_search, download, hashing, interop,
-    keys, kinds, local, lookup, model_detail, rate_limit, remove, sidecar,
+    keys, kinds, local, logs, lookup, model_detail, rate_limit, remove, sidecar,
 )
 
 # ---------------------------------------------------------------------------
@@ -7562,7 +7563,10 @@ def test_download_manager_jobs_order_meta_and_finished_cap():
     assert len(jobs) == 50  # finished cap
     assert [j["job_id"] for j in jobs][:3] == ["j59", "j58", "j57"]  # newest first
     assert "first" not in [j["job_id"] for j in jobs]  # oldest evicted
-    assert set(jobs[0]) == {"job_id", "status", "bytes", "total", "message", "meta", "created_at", "started_at", "finished_at"}
+    assert set(jobs[0]) == {
+        "job_id", "status", "bytes", "total", "message", "meta", "created_at", "started_at", "finished_at",
+        "speed_bps", "eta_s", "avg_bps", "read_s", "write_s", "finalize_s",
+    }
     assert jobs[0]["status"] == "ok" and jobs[0]["bytes"] == 7 and jobs[0]["finished_at"] is not None
 
     gate = _Gate()
@@ -8726,9 +8730,297 @@ ALL_TESTS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Speed/ETA and read/write attribution -- all on a fake clock, no real sleeps.
+# ---------------------------------------------------------------------------
+
+_MB = 1024 * 1024
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class _ProgressDriver:
+    """A `stream_fn` the test steps by hand: `report()` makes the job's own
+    thread call `progress_cb` and returns once it has."""
+
+    def __init__(self):
+        self._inbox = queue.Queue()
+        self._done = queue.Queue()
+
+    def stream(self, url, dest_path, *, max_size_bytes, timeout, progress_cb, should_cancel):
+        while True:
+            kind, value = self._inbox.get(timeout=5)
+            if kind == "finish":
+                return value
+            progress_cb(*value)
+            self._done.put(True)
+
+    def report(self, written, total):
+        self._inbox.put(("progress", (written, total)))
+        self._done.get(timeout=5)
+
+    def finish(self, manager, job_id, reason="ok", **extra):
+        self._inbox.put(("finish", {"reason": reason, "message": "", "bytes_written": 0, **extra}))
+        for _ in range(1000):
+            if manager.progress(job_id)["status"] != "downloading":
+                return
+            time.sleep(0.001)
+        raise AssertionError("job never finished")
+
+
+def _speed_fixture():
+    clock, driver = _Clock(), _ProgressDriver()
+    manager = download.DownloadManager(stream_fn=driver.stream, clock=clock)
+    manager.start("s", _u("s"), "/tmp/speed-does-not-exist.bin")
+    return clock, driver, manager
+
+
+def _rate(manager, job_id="s"):
+    progress = manager.progress(job_id)
+    return progress["speed_bps"], progress["eta_s"]
+
+
+def _feed(clock, driver, start, step, count, total, dt=1.0):
+    written = start
+    for _ in range(count):
+        clock.now += dt
+        written += step
+        driver.report(written, total)
+    return written
+
+
+def test_speed_and_eta_at_a_steady_rate_in_progress_and_jobs():
+    clock, driver, manager = _speed_fixture()
+    assert _rate(manager) == (None, None)  # nothing reported yet
+    driver.report(2 * _MB, 100 * _MB)
+    clock.now += 5
+    assert _rate(manager) == (None, None)  # only a baseline, so nothing to say
+    clock.now -= 5
+    _feed(clock, driver, 2 * _MB, 2 * _MB, 20, 100 * _MB)  # 42 MB after 20 s
+    assert _rate(manager) == (2 * _MB, 29)  # 58 MB left at 2 MB/s
+    entry = manager.jobs()["jobs"][0]
+    assert (entry["speed_bps"], entry["eta_s"]) == (2 * _MB, 29)
+    assert entry["avg_bps"] is None and entry["read_s"] is None
+    driver.finish(manager, "s")
+    assert _rate(manager) == (None, None)
+
+
+def test_speed_needs_a_minimum_span():
+    clock, driver, manager = _speed_fixture()
+    driver.report(_MB, 100 * _MB)
+    _feed(clock, driver, _MB, _MB, 1, 100 * _MB, dt=0.5)
+    assert _rate(manager) == (None, None)
+    driver.finish(manager, "s")
+
+
+def test_speed_decays_towards_zero_on_a_stall():
+    clock, driver, manager = _speed_fixture()
+    driver.report(_MB, 1000 * _MB)
+    _feed(clock, driver, _MB, _MB, 20, 1000 * _MB)
+    seen = [_rate(manager)[0]]
+    for _ in range(3):
+        clock.now += 3
+        seen.append(_rate(manager)[0])
+    assert seen[0] == _MB
+    assert seen == sorted(seen, reverse=True) and len(set(seen)) == 4
+    clock.now += 60
+    assert _rate(manager) == (0, None)
+    driver.finish(manager, "s")
+
+
+def test_speed_ignores_bytes_resumed_from_disk():
+    clock, driver, manager = _speed_fixture()
+    driver.report(500 * _MB, 1000 * _MB)  # the resumed offset, before any read
+    _feed(clock, driver, 500 * _MB, _MB, 4, 1000 * _MB)
+    assert _rate(manager) == (_MB, 496)
+    driver.finish(manager, "s")
+
+
+def test_speed_rebaselines_when_the_count_goes_backwards():
+    clock, driver, manager = _speed_fixture()
+    driver.report(500 * _MB, 1000 * _MB)
+    _feed(clock, driver, 500 * _MB, _MB, 3, 1000 * _MB)
+    clock.now += 1
+    driver.report(_MB, 1000 * _MB)  # started over from zero
+    assert _rate(manager) == (None, None)
+    _feed(clock, driver, _MB, 4 * _MB, 3, 1000 * _MB)
+    assert _rate(manager)[0] == 4 * _MB
+    driver.finish(manager, "s")
+
+
+def test_speed_with_an_unknown_total_has_no_eta():
+    clock, driver, manager = _speed_fixture()
+    driver.report(_MB, None)
+    _feed(clock, driver, _MB, _MB, 4, None)
+    assert _rate(manager) == (_MB, None)
+    driver.finish(manager, "s")
+
+
+def test_no_speed_once_every_byte_is_in():
+    clock, driver, manager = _speed_fixture()
+    driver.report(_MB, 5 * _MB)
+    _feed(clock, driver, _MB, _MB, 4, 5 * _MB)
+    assert _rate(manager) == (None, None)
+    driver.finish(manager, "s")
+
+
+def test_queued_job_has_no_speed():
+    clock, driver, manager = _speed_fixture()
+    manager.start("q", _u("q"), "/tmp/speed-queued.bin")
+    assert manager.progress("q")["status"] == "queued"
+    assert _rate(manager, "q") == (None, None)
+    manager.cancel("q")
+    driver.finish(manager, "s")
+
+
+def test_speed_and_timing_reset_on_retry():
+    clock, driver, manager = _speed_fixture()
+    driver.report(_MB, 100 * _MB)
+    _feed(clock, driver, _MB, _MB, 4, 100 * _MB)
+    driver.finish(manager, "s", reason="incomplete", read_s=3.0, write_s=1.0, finalize_s=0.0, avg_bps=_MB)
+    entry = manager.jobs()["jobs"][0]
+    assert (entry["read_s"], entry["write_s"], entry["avg_bps"]) == (3.0, 1.0, _MB)
+    assert manager.retry("s")["reason"] == "started"
+    entry = manager.jobs()["jobs"][0]
+    assert all(entry[k] is None for k in ("speed_bps", "eta_s", "avg_bps", "read_s", "write_s", "finalize_s"))
+    driver.report(5 * _MB, 100 * _MB)
+    clock.now += 2
+    assert _rate(manager) == (None, None)  # the previous run's samples are gone
+    driver.finish(manager, "s")
+
+
+def test_speed_sample_memory_is_bounded():
+    meter = download._SpeedMeter()
+    for i in range(20000):
+        meter.add(i * 0.002, i * 1000)
+    assert len(meter._samples) <= download.SPEED_WINDOW_S / download._SPEED_SAMPLE_GAP_S + 2
+    assert abs(meter.speed(40.0) - 500000) < 5000
+
+
+def _timed_download(tmp, *, payload, read_cost, write_cost, close_cost=0.0, rename_cost=0.0, part=None, fail_read=False):
+    """One `stream_download` whose reads, writes, close and rename each move
+    the fake clock by a fixed amount."""
+    clock = _Clock()
+    dest = os.path.join(tmp, "t.bin")
+    url = "https://civitai.com/x"
+
+    class _Response(_FakeDownloadResponse):
+        def read(self, n=-1):
+            clock.now += read_cost
+            if fail_read and not self._body:
+                raise OSError("connection reset")
+            return super().read(n)
+
+    class _File:
+        def __init__(self, path, mode):
+            self._fh = open(path, mode)
+
+        def write(self, data):
+            clock.now += write_cost
+            return self._fh.write(data)
+
+        def close(self):
+            clock.now += close_cost
+            self._fh.close()
+
+    def fake_open(path, mode="r", **kwargs):
+        return _File(path, mode) if str(path).endswith(".part") else open(path, mode, **kwargs)
+
+    headers = {"Content-Length": str(len(payload))}
+    status = None
+    if part is not None:
+        with open(dest + ".part", "wb") as fh:
+            fh.write(part)
+        with open(dest + ".part.json", "w", encoding="utf-8") as fh:
+            json.dump({"source": download._source_id(url)}, fh)
+        total = len(part) + len(payload)
+        headers["Content-Range"] = f"bytes {len(part)}-{total - 1}/{total}"
+        status = 206
+
+    def opener(u, timeout, headers=None, _response_headers=headers):
+        response = _Response(payload, headers=_response_headers)
+        if status:
+            response.status = status
+        return response
+
+    real_replace = os.replace
+
+    def slow_replace(src, dst):
+        clock.now += rename_cost
+        real_replace(src, dst)
+
+    download.open = fake_open
+    download.os.replace = slow_replace
+    try:
+        return download.stream_download(url, dest, opener=opener, chunk_size=1024, clock=clock)
+    finally:
+        del download.open
+        download.os.replace = real_replace
+
+
+def test_stream_download_attributes_time_to_read_write_and_rename():
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _timed_download(tmp, payload=b"x" * 4096, read_cost=2.0, write_cost=0.5, close_cost=3.0, rename_cost=7.0)
+    assert result["reason"] == "ok"
+    assert result["read_s"] == 10.0  # four chunks and the empty last read
+    assert result["write_s"] == 5.0  # four writes and the close
+    assert result["finalize_s"] == 7.0
+    assert result["transferred_bytes"] == 4096
+    assert result["avg_bps"] == round(4096 / 15.0)
+
+
+def test_stream_download_average_excludes_resumed_bytes():
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _timed_download(tmp, payload=b"y" * 2048, part=b"x" * 8192, read_cost=1.0, write_cost=0.0)
+    assert result["reason"] == "ok" and result["bytes_written"] == 10240
+    assert result["transferred_bytes"] == 2048
+    assert result["avg_bps"] == round(2048 / 3.0)
+
+
+def test_stream_download_failure_keeps_the_timing():
+    with tempfile.TemporaryDirectory() as tmp:
+        result = _timed_download(tmp, payload=b"x" * 1024, read_cost=2.0, write_cost=1.0, close_cost=1.0, fail_read=True)
+    assert result["reason"] == "offline"
+    assert (result["read_s"], result["write_s"], result["avg_bps"]) == (4.0, 2.0, round(1024 / 6.0))
+
+
+def test_download_summary_log_line_carries_the_timing():
+    line = logs.format_download_summary(
+        file_name="a.bin", reason="ok", bytes_written=10, duration_ms=5.0,
+        read_s=1.5, write_s=0.25, finalize_s=0.0, avg_bps=34.2 * _MB,
+    )
+    assert line.endswith("duration=5ms, read=1500ms, write=250ms, rename=0ms, avg=34.2MB/s")
+    plain = logs.format_download_summary(file_name="a.bin", reason="offline", bytes_written=0, duration_ms=5.0)
+    assert plain.endswith("duration=5ms")
+
+
+SPEED_TESTS = [
+    test_speed_and_eta_at_a_steady_rate_in_progress_and_jobs,
+    test_speed_needs_a_minimum_span,
+    test_speed_decays_towards_zero_on_a_stall,
+    test_speed_ignores_bytes_resumed_from_disk,
+    test_speed_rebaselines_when_the_count_goes_backwards,
+    test_speed_with_an_unknown_total_has_no_eta,
+    test_no_speed_once_every_byte_is_in,
+    test_queued_job_has_no_speed,
+    test_speed_and_timing_reset_on_retry,
+    test_speed_sample_memory_is_bounded,
+    test_stream_download_attributes_time_to_read_write_and_rename,
+    test_stream_download_average_excludes_resumed_bytes,
+    test_stream_download_failure_keeps_the_timing,
+    test_download_summary_log_line_carries_the_timing,
+]
+
+
 if __name__ == "__main__":
     failures = []
-    for test in ALL_TESTS:
+    for test in ALL_TESTS + SPEED_TESTS:
         try:
             test()
             print(f"PASS  {test.__name__}")
@@ -8739,7 +9031,7 @@ if __name__ == "__main__":
             failures.append(test.__name__)
             print(f"FAIL  {test.__name__}: {type(exc).__name__}: {exc}")
 
-    total = len(ALL_TESTS)
+    total = len(ALL_TESTS + SPEED_TESTS)
     passed = total - len(failures)
     print(f"\n{passed}/{total} tests passed")
     if failures:

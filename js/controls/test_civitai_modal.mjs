@@ -3856,6 +3856,64 @@ await asyncTest("banner follows the SELECTED version: with a non-default version
   });
 });
 
+// ---- download speed, time left and where the time went ---------------------
+
+test("downloadJobRow: speed + time left while downloading; average + network/disk split when finished", () => {
+  const MB = 1024 * 1024;
+  const base = { job_id: "j", meta: {}, bytes: 50 * MB, total: 100 * MB };
+  const live = downloadJobRow({ ...base, status: "downloading", speed_bps: 34.2 * MB, eta_s: 130 });
+  assert.equal(live.rateText, "34.2 MB/s · 2m 10s left");
+  assert.equal(live.rateTitle, "");
+  assert.equal(downloadJobRow({ ...base, status: "downloading", speed_bps: null, eta_s: null }).rateText, "");
+  const done = downloadJobRow({ ...base, status: "ok", avg_bps: 20 * MB, read_s: 19, write_s: 0.5, finalize_s: 0.5 });
+  assert.equal(done.rateText, "avg 20.0 MB/s");
+  assert.equal(done.rateTitle, "Waiting on network 95% · writing to disk 5%");
+  assert.equal(downloadJobRow({ ...base, status: "ok", avg_bps: 20 * MB }).rateTitle, "");
+  for (const status of ["ok", "downloading", "queued", "error"]) {
+    assert.equal(downloadJobRow({ ...base, status }).rateText, "", `older server, ${status}`);
+  }
+});
+
+await asyncTest("Downloads tab: the rows render the live rate and the finished average with its tooltip", async () => {
+  _resetDownloadStateForTests();
+  _resetModalForTests();
+  resetInstalledListCache();
+  const MB = 1024 * 1024;
+  const state = { jobs: [
+    { job_id: "a", status: "downloading", bytes: 50 * MB, total: 100 * MB, meta: { name: "Live" }, speed_bps: 10 * MB, eta_s: 5 },
+    { job_id: "b", status: "ok", bytes: 100 * MB, total: 100 * MB, meta: { name: "Done" }, avg_bps: 25 * MB, read_s: 3, write_s: 1, finalize_s: 0 },
+  ] };
+  stubFetchForDownloads(state);
+  try {
+    const doc = makeDocStub();
+    const handle = openCivitaiModal({ doc, pollIntervalMs: 30 });
+    await settle();
+    click(downloadsTabBtnOf(handle.scrim));
+    await settle();
+    const rates = findAll(handle.scrim, "wtn-cm-dl-rate");
+    assert.deepEqual(rates.map((r) => r.textContent), ["· 10.0 MB/s · <1m left", "· avg 25.0 MB/s"]);
+    assert.equal(rates[1].title, "Waiting on network 75% · writing to disk 25%");
+    handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+    _resetModalForTests();
+    resetInstalledListCache();
+  }
+});
+
+await asyncTest("progress tick with speed: the grid card's label is patched in place", async () => {
+  await progressFixture(async ({ handle, prog }) => {
+    const card = cardOf(handle, "Alpha");
+    const label = findAll(card, "wtn-cm-sub").find((e) => e.textContent === "10%");
+    assert.ok(label);
+    prog["m-1"] = { status: "downloading", bytes: 42, total: 100, speed_bps: 34 * 1024 * 1024, eta_s: 130 };
+    await tick();
+    assert.equal(cardOf(handle, "Alpha"), card, "no full render");
+    assert.equal(label.textContent, "42% · 34 MB/s · 2m left");
+  });
+});
+
 console.log(`\n${count - failures}/${count} passed`);
 if (failures > 0) {
   process.exitCode = 1;

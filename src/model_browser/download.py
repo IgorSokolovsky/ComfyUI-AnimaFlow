@@ -71,10 +71,12 @@ a string) -- see `logs.py`'s own module docstring for the full contract.
 from __future__ import annotations
 
 import collections
+import contextlib
 import http.client
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -893,6 +895,55 @@ def _open(opener: Callable[..., Any], url: str, timeout: float, headers: Optiona
 
 
 # ---------------------------------------------------------------------------
+# Where the time goes (measurement only -- nothing here changes a transfer).
+# ---------------------------------------------------------------------------
+
+
+def _new_timing() -> Dict[str, Any]:
+    """One `stream_download` call's accumulators, shared by both `_transfer`
+    attempts when it restarts from zero. `bytes` counts what was read off the
+    network by THIS call, never a resumed `.part`'s bytes already on disk."""
+    return {"entered": False, "read_s": 0.0, "write_s": 0.0, "finalize_s": 0.0, "loop_s": 0.0, "bytes": 0}
+
+
+@contextlib.contextmanager
+def _timed(timing: Dict[str, Any], key: str, clock: Callable[[], float]):
+    """Adds the body's duration to `timing[key]`, also when it raises."""
+    started = clock()
+    try:
+        yield
+    finally:
+        timing[key] += clock() - started
+
+
+@contextlib.contextmanager
+def _timed_part_file(fh: Any, timing: Dict[str, Any], clock: Callable[[], float]):
+    """`with fh:`, with the close counted as write time -- on a FUSE mount the
+    flush-on-close can be where the writing actually happens."""
+    try:
+        yield fh
+    finally:
+        with _timed(timing, "write_s", clock):
+            fh.close()
+
+
+def _timing_fields(timing: Dict[str, Any]) -> Dict[str, Any]:
+    """The additive result keys. Empty when no byte was ever asked for (an
+    HTTP error, a login page, ...), so those results are unchanged.
+    `avg_bps` is bytes over the whole read/write loop (close included)."""
+    if not timing["entered"]:
+        return {}
+    avg = int(round(timing["bytes"] / timing["loop_s"])) if timing["bytes"] and timing["loop_s"] > 0 else None
+    return {
+        "read_s": round(timing["read_s"], 3),
+        "write_s": round(timing["write_s"], 3),
+        "finalize_s": round(timing["finalize_s"], 3),
+        "transferred_bytes": timing["bytes"],
+        "avg_bps": avg,
+    }
+
+
+# ---------------------------------------------------------------------------
 # The stream itself.
 # ---------------------------------------------------------------------------
 
@@ -908,6 +959,7 @@ def stream_download(
     progress_cb: Optional[Callable[[int, Optional[int]], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
     expected_sha256: Optional[str] = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
     """Console-logging wrapper (task: "wire the model browser into the
     pack's existing console-logging setting") over `_stream_download_core`
@@ -935,19 +987,20 @@ def stream_download(
     """
     file_name = os.path.basename(dest_path) if isinstance(dest_path, str) else None
     logs_mod.log_debug(_logger, logs_mod.format_request_debug, url=url)
-    started = time.monotonic()
+    started = clock()
     result = _stream_download_core(
         url, dest_path,
         max_size_bytes=max_size_bytes, timeout=timeout, chunk_size=chunk_size,
         opener=opener, progress_cb=progress_cb, should_cancel=should_cancel,
-        expected_sha256=expected_sha256,
+        expected_sha256=expected_sha256, clock=clock,
     )
-    duration_ms = (time.monotonic() - started) * 1000
+    duration_ms = (clock() - started) * 1000
     reason = result.get("reason") if isinstance(result, dict) else None
     bytes_written = result.get("bytes_written", 0) if isinstance(result, dict) else 0
     logs_mod.log_summary(
         _logger, logs_mod.format_download_summary,
         file_name=file_name, reason=reason, bytes_written=bytes_written, duration_ms=duration_ms,
+        **{key: result.get(key) for key in ("read_s", "write_s", "finalize_s", "avg_bps") if isinstance(result, dict)},
     )
     if reason != "ok":
         logs_mod.log_debug(
@@ -969,6 +1022,7 @@ def _stream_download_core(
     progress_cb: Optional[Callable[[int, Optional[int]], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
     expected_sha256: Optional[str] = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
     """Stream `url` to `<dest_path>.part`, then atomically rename it to
     `dest_path` on success (§9) -- ALWAYS returns a dict, never raises for a
@@ -1018,6 +1072,11 @@ def _stream_download_core(
     `dest_path` itself is only ever created by the atomic rename of a
     complete, gate-passing file, so `destination_exists` never counts a
     partial download as installed.
+
+    TIMING. Once the read loop has been entered the result also carries
+    `read_s` (inside `response.read`), `write_s` (inside `write` and the
+    part file's close), `finalize_s` (the rename), `transferred_bytes` and
+    `avg_bps` -- see `_timing_fields`.
     """
     if not _is_https(url):
         return {"reason": "offline", "offline_reason": "invalid_url", "message": "Refusing a non-HTTPS download URL.", "bytes_written": 0}
@@ -1032,9 +1091,11 @@ def _stream_download_core(
         except OSError as exc:
             return {"reason": "write_error", "message": f"Could not create the destination folder ({_describe_exc(exc)}).", "bytes_written": 0}
 
+    timing = _new_timing()
     kwargs = dict(
         max_size_bytes=max_size_bytes, timeout=timeout, chunk_size=chunk_size, opener=opener,
         progress_cb=progress_cb, should_cancel=should_cancel, expected_sha256=expected_sha256,
+        clock=clock, timing=timing,
     )
     result = _transfer(url, dest_path, part_path, allow_resume=True, **kwargs)
     if result.get("_restart"):
@@ -1044,6 +1105,7 @@ def _stream_download_core(
         result = _transfer(url, dest_path, part_path, allow_resume=False, **kwargs)
         result["restarted"] = True
     result.pop("_restart", None)
+    result.update(_timing_fields(timing))
     return result
 
 
@@ -1060,6 +1122,8 @@ def _transfer(
     progress_cb: Optional[Callable[[int, Optional[int]], None]],
     should_cancel: Optional[Callable[[], bool]],
     expected_sha256: Optional[str],
+    clock: Callable[[], float],
+    timing: Dict[str, Any],
 ) -> Dict[str, Any]:
     """ONE request/transfer attempt. Returns the final result dict, or
     `{"_restart": True}` (with `.part` already deleted) meaning "continuing
@@ -1089,6 +1153,7 @@ def _transfer(
             headers["If-Range"] = validator
 
     bytes_written = resume_from
+    loop_started: Optional[float] = None
     total: Optional[int] = None
     resumed = False
     in_write = False
@@ -1142,26 +1207,31 @@ def _transfer(
             last_modified_now = _header(response, "Last-Modified") or (prior.get("last_modified") if resumed else None)
 
             in_write = True
-            with open(part_path, mode) as out:
+            with _timed_part_file(open(part_path, mode), timing, clock) as out:
                 _write_part_meta(part_path, {
                     "etag": etag_now, "last_modified": last_modified_now, "total": total, "source": source,
                 })
                 in_write = False
                 if resumed and progress_cb is not None:
                     progress_cb(bytes_written, total)
+                timing["entered"] = True
+                loop_started = clock()
                 while True:
                     if should_cancel is not None and should_cancel():
                         outcome = "cancelled"
                         break
-                    chunk = response.read(chunk_size)
+                    with _timed(timing, "read_s", clock):
+                        chunk = response.read(chunk_size)
                     if not chunk:
                         break
+                    timing["bytes"] += len(chunk)
                     bytes_written += len(chunk)
                     if bytes_written > max_size_bytes:
                         outcome = "too_large"
                         break
                     in_write = True
-                    out.write(chunk)
+                    with _timed(timing, "write_s", clock):
+                        out.write(chunk)
                     in_write = False
                     if progress_cb is not None:
                         progress_cb(bytes_written, total)
@@ -1177,6 +1247,10 @@ def _transfer(
             return {"reason": "write_error", "message": f"Could not write the file ({_describe_exc(exc)}).", "bytes_written": bytes_written}
         result = _network_failure_result(exc, written=bytes_written, total=total, timeout=timeout)
         return _fail(result, keep=True)
+    finally:
+        # After the `with`, so the part file's close is inside the total.
+        if loop_started is not None:
+            timing["loop_s"] += clock() - loop_started
 
     if outcome == "cancelled":
         _cleanup_part(part_path)
@@ -1241,7 +1315,8 @@ def _transfer(
             })
 
     try:
-        os.replace(part_path, dest_path)
+        with _timed(timing, "finalize_s", clock):
+            os.replace(part_path, dest_path)
     except OSError as exc:
         _cleanup_part(part_path)
         return {"reason": "write_error", "message": f"Could not finalise the download ({_describe_exc(exc)}).", "bytes_written": bytes_written}
@@ -1611,6 +1686,83 @@ def _public_status(status: str) -> str:
     return "error"
 
 
+# The live speed/ETA shown while a job downloads.
+SPEED_WINDOW_S = 8.0
+# Samples closer together than this are merged, which is what bounds the
+# sample memory (at most about `SPEED_WINDOW_S / _SPEED_SAMPLE_GAP_S` entries)
+# however often progress is reported.
+_SPEED_SAMPLE_GAP_S = 0.25
+_SPEED_MIN_SPAN_S = 1.0
+# Below this an ETA is noise ("412h left"), so none is given.
+_ETA_MIN_BPS = 1024.0
+
+
+class _SpeedMeter:
+    """Rolling bytes/second over the last `SPEED_WINDOW_S`, from cumulative
+    byte counts. NOT thread-safe: `DownloadManager` calls it under its lock.
+
+    The first count is only a BASELINE: it is either a resumed `.part`'s
+    offset (bytes that were already on disk) or a fresh transfer's first
+    chunk, whose own duration is unknown. A count that goes backwards (a
+    restart from zero) starts over the same way."""
+
+    def __init__(self) -> None:
+        self._samples: "collections.deque" = collections.deque()
+        self._latest = 0
+        self._advanced = False
+
+    def add(self, now: float, count: int) -> None:
+        if not self._samples or count < self._latest:
+            self._samples.clear()
+            self._samples.append((now, count))
+            self._latest = count
+            self._advanced = False
+            return
+        if count > self._latest:
+            self._advanced = True
+        self._latest = count
+        self._trim(now)
+        if now - self._samples[-1][0] >= _SPEED_SAMPLE_GAP_S:
+            self._samples.append((now, count))
+
+    def _trim(self, now: float) -> None:
+        # Keep ONE sample at or before the window's start as the anchor.
+        while len(self._samples) > 1 and self._samples[1][0] <= now - SPEED_WINDOW_S:
+            self._samples.popleft()
+
+    def speed(self, now: float) -> Optional[float]:
+        """Evaluated against `now`, so a stalled transfer decays to 0.
+        `None` until there is enough data to say anything."""
+        if not self._advanced:
+            return None
+        self._trim(now)
+        since, count = self._samples[0]
+        span = now - since
+        if span < _SPEED_MIN_SPAN_S:
+            return None
+        return (self._latest - count) / span
+
+
+def _rate_fields(job: Dict[str, Any], now: float) -> Dict[str, Optional[int]]:
+    """`speed_bps`/`eta_s` for `job`; both `None` unless it is downloading and
+    there are bytes still to come."""
+    none: Dict[str, Optional[int]] = {"speed_bps": None, "eta_s": None}
+    meter = job.get("meter")
+    if job["status"] != "downloading" or meter is None:
+        return none
+    total = job["total"]
+    if total and job["bytes"] >= total:
+        return none  # all bytes are in; only the finishing steps remain
+    speed = meter.speed(now)
+    if speed is None:
+        return none
+    eta = int(math.ceil((total - job["bytes"]) / speed)) if total and speed >= _ETA_MIN_BPS else None
+    return {"speed_bps": int(round(speed)), "eta_s": eta}
+
+
+_TIMING_JOB_KEYS = ("avg_bps", "read_s", "write_s", "finalize_s")
+
+
 class DownloadManager:
     """A FIFO download queue with BOUNDED concurrency (§9), progress reported
     to the UI and a cancel. A single process-wide instance lives in `api.py`
@@ -1649,8 +1801,10 @@ class DownloadManager:
         *,
         stream_fn: Callable[..., Dict[str, Any]] = stream_download,
         preview_opener: Optional[Callable[[str, float], Any]] = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self._lock = threading.Lock()
+        self._clock = clock  # monotonic; only for the speed/ETA maths
         self._stream_fn = stream_fn
         # The one seam a test injects a fake image-fetch opener through
         # (`finalize_successful_download`'s own `preview_opener` param) --
@@ -1711,6 +1865,7 @@ class DownloadManager:
                 continue  # cancelled while waiting -- never starts
             job["status"] = "downloading"
             job["started_at"] = time.time()
+            job["meter"] = _SpeedMeter()  # fresh per run, so a retry starts clean
             self._running.add(id(job))
             thread = threading.Thread(
                 target=self._run, args=(job,),
@@ -1733,6 +1888,7 @@ class DownloadManager:
                 if self._jobs.get(job_id) is job:
                     job["bytes"] = bytes_written
                     job["total"] = total
+                    job["meter"].add(self._clock(), bytes_written)
 
         result: Dict[str, Any] = {"reason": "offline", "message": "Download failed.", "bytes_written": 0}
         try:
@@ -1781,6 +1937,8 @@ class DownloadManager:
                     job["message"] = result.get("message", "")
                     job["bytes"] = result.get("bytes_written", job["bytes"])
                     job["finished_at"] = time.time()
+                    for key in _TIMING_JOB_KEYS:
+                        job[key] = result.get(key)
                 self._running.discard(id(job))
                 self._pump_locked()
 
@@ -1925,6 +2083,9 @@ class DownloadManager:
             job["created_at"] = time.time()
             job["started_at"] = None
             job["finished_at"] = None
+            job["meter"] = None
+            for key in _TIMING_JOB_KEYS:
+                job[key] = None
             job["cancel_event"] = threading.Event()  # the old one may be set (a cancelled job)
             self._queue.append(job)
             self._pump_locked()
@@ -1933,10 +2094,13 @@ class DownloadManager:
     def jobs(self) -> Dict[str, Any]:
         """Every known job, newest first -- `{"jobs": [{"job_id", "status",
         "bytes", "total", "message", "meta", "created_at", "started_at",
-        "finished_at"}]}`, `status` one of `queued|downloading|ok|error|
+        "finished_at", "speed_bps", "eta_s", "avg_bps", "read_s", "write_s",
+        "finalize_s"}]}`, `status` one of `queued|downloading|ok|error|
         cancelled` (the detailed failure reason is in `message`; `progress()`
-        keeps the detailed status)."""
+        keeps the detailed status). `speed_bps`/`eta_s` are only set while
+        downloading; the last four only once a run that read bytes finished."""
         with self._lock:
+            now = self._clock()
             ordered = sorted(self._jobs.values(), key=lambda j: j["seq"], reverse=True)
             return {"jobs": [
                 {
@@ -1944,6 +2108,8 @@ class DownloadManager:
                     "bytes": j["bytes"], "total": j["total"], "message": j["message"],
                     "meta": j["meta"], "created_at": j["created_at"],
                     "started_at": j["started_at"], "finished_at": j["finished_at"],
+                    **_rate_fields(j, now),
+                    **{key: j.get(key) for key in _TIMING_JOB_KEYS},
                 }
                 for j in ordered
             ]}
@@ -1961,13 +2127,17 @@ class DownloadManager:
         """The current state of `job_id` -- `{"reason": "ok", "status":
         "queued"|"downloading"|"ok"|"cancelled"|"too_large"|"key_required"|
         "offline"|"write_error", "bytes": int, "total": int|None, "message":
-        str}`, or `{"reason": "unknown_job"}` if `job_id` isn't a job this
+        str, "speed_bps": int|None, "eta_s": int|None}`, or
+        `{"reason": "unknown_job"}` if `job_id` isn't a job this
         manager knows about (never started, or pruned/cleared)."""
         with self._lock:
             job = self._jobs.get(job_id) if isinstance(job_id, str) else None
             if job is None:
                 return {"reason": "unknown_job", "message": "No such download job."}
-            return {"reason": "ok", "status": job["status"], "bytes": job["bytes"], "total": job["total"], "message": job["message"]}
+            return {
+                "reason": "ok", "status": job["status"], "bytes": job["bytes"], "total": job["total"],
+                "message": job["message"], **_rate_fields(job, self._clock()),
+            }
 
     def cancel(self, job_id: Any) -> Dict[str, Any]:
         """Cancel `job_id`. A QUEUED job is dropped on the spot (status

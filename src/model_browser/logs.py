@@ -289,12 +289,23 @@ format_search_engine_debug = _safe(_format_search_engine_debug_impl)
 
 def _format_download_summary_impl(
     *, file_name: Any, reason: str, bytes_written: int = 0, duration_ms: Optional[float] = None,
+    read_s: Optional[float] = None, write_s: Optional[float] = None,
+    finalize_s: Optional[float] = None, avg_bps: Optional[float] = None,
 ) -> str:
     name_text = file_name if isinstance(file_name, str) and file_name else "(unknown file)"
     duration_text = f", duration={float(duration_ms):.0f}ms" if duration_ms is not None else ""
+    # Where the time went: `read` is waiting on the network, `write`/`rename`
+    # are the disk. Each is omitted when the transfer never got that far.
+    timing_text = "".join(
+        f", {label}={float(value) * 1000:.0f}ms"
+        for label, value in (("read", read_s), ("write", write_s), ("rename", finalize_s))
+        if value is not None
+    )
+    if avg_bps is not None:
+        timing_text += f", avg={float(avg_bps) / 1024 ** 2:.1f}MB/s"
     return (
         f"[AnimaFlow] Model Browser download: file='{name_text}', status={reason}, "
-        f"bytes={int(bytes_written)}{duration_text}"
+        f"bytes={int(bytes_written)}{duration_text}{timing_text}"
     )
 
 
