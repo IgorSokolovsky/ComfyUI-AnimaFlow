@@ -495,7 +495,9 @@ DEFAULT_CONFIG = {
         {"folder": "models/upscale_models",  "file": "4x_NMKD-Siax_200k.pth",                       "url": "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/4x_NMKD-Siax_200k.pth",                                          "enabled": True},
         {"folder": "models/text_encoders",   "file": "qwen_3_06b_base.safetensors",                 "url": "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors",  "enabled": True},
     ],
-    "tunnel": {"pinggy_token": "", "remember_token": True},
+    # No token here: it comes from the PINGGY_TOKEN Colab Secret. Older configs
+    # may still carry one until the secret is read (migrate_saved_token).
+    "tunnel": {},
 }
 
 # ---- config load / merge / save --------------------------------------------
@@ -608,7 +610,7 @@ def load_config():
             _write_atomic(bak, text)
         except Exception as e:
             print("⚠ couldn't refresh the config .bak:", e)
-    _remember_secret(cfg["tunnel"].get("pinggy_token"), 6)
+    _remember_secret(cfg["tunnel"].get("pinggy_token"))
     return cfg
 
 def save_config(cfg):
@@ -624,7 +626,7 @@ def save_config(cfg):
     return True
 
 def backup_config_for_reset():
-    """Copy the config aside before a reset, WITHOUT the pinggy token (a reset is
+    """Copy the config aside before a reset, WITHOUT any saved pinggy token (a reset is
     how the token gets cleared). Returns the path, or None with no config yet.
     Raises when the copy can't be made, so the reset doesn't happen."""
     if not os.path.exists(CONFIG_PATH):
@@ -633,8 +635,8 @@ def backup_config_for_reset():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             saved = json.load(f)
-        saved["tunnel"]["pinggy_token"] = ""
-    except (ValueError, KeyError, TypeError):
+        saved["tunnel"].pop("pinggy_token", None)
+    except (ValueError, KeyError, TypeError, AttributeError):
         shutil.copyfile(CONFIG_PATH, path)     # damaged: keep the bytes as they are
     else:
         _write_atomic(path, json.dumps(saved, indent=2))
@@ -660,6 +662,140 @@ def masked_config_json(cfg):
     if view.get("tunnel", {}).get("pinggy_token"):
         view["tunnel"]["pinggy_token"] = "••••••••"
     return json.dumps(view, indent=2)
+
+# ---- Colab Secrets -----------------------------------------------------------
+# The panel cell reads them while it runs: a normal cell execution, where userdata
+# is known to work, unlike inside a button callback. Values live in this dict and
+# nowhere else -- not the config, a widget or a log.
+PINGGY_SECRET = "PINGGY_TOKEN"
+TUNNEL_SECRET = "COMFY_PASSWORD"
+_SECRET_CACHE = {}       # secret name -> (value, status, fix)
+
+def read_secret(name):
+    """(value, status, fix). status: ok · missing · empty · denied · timeout ·
+    unavailable (not Colab) · error. Never raises for a secrets problem, and never
+    reports the exception's text, only its type."""
+    try:
+        from google.colab import userdata
+        value = userdata.get(name)
+    except Exception as e:
+        kind = type(e).__name__
+        if "NotFound" in kind:
+            return None, "missing", f"add a secret named {name} under 🔑 Secrets in the left sidebar"
+        if "Access" in kind:
+            return None, "denied", f"turn on 'Notebook access' for {name} under 🔑 Secrets"
+        if "Timeout" in kind:
+            return None, "timeout", f"Colab didn't answer for {name}; re-run the panel cell"
+        if isinstance(e, ImportError):
+            return None, "unavailable", "Colab Secrets aren't available outside Colab"
+        return None, "error", f"Colab Secrets could not be read ({kind}); re-run the panel cell"
+    if not isinstance(value, str) or not value.strip():
+        return None, "empty", f"the secret {name} is empty — set its value under 🔑 Secrets"
+    _remember_secret(value)
+    _remember_secret(value.strip())
+    return value, "ok", None
+
+def _token_secret():
+    """The token's outcome, "not found" included: asking again at every connect
+    would put userdata back inside a button callback."""
+    if PINGGY_SECRET not in _SECRET_CACHE:
+        _SECRET_CACHE[PINGGY_SECRET] = read_secret(PINGGY_SECRET)
+    return _SECRET_CACHE[PINGGY_SECRET]
+
+def load_secrets(want_password):
+    """Forget everything, then read again -- so a secret that was removed, or had
+    its access revoked, doesn't survive a re-run of the panel cell."""
+    _SECRET_CACHE.clear()
+    results = {PINGGY_SECRET: _token_secret()}
+    if want_password:
+        results[TUNNEL_SECRET] = result = read_secret(TUNNEL_SECRET)
+        if result[1] == "ok":
+            _SECRET_CACHE[TUNNEL_SECRET] = result
+    return results
+
+def pinggy_token_for_tunnel(typed, saved, log):
+    """The token to connect with: typed in the panel, else the secret, else one
+    saved by an older launcher, else "" (free tunnel). Logs the source only."""
+    token, source, problem = (typed or "").strip(), "the field in this panel (this session only)", None
+    if not token:
+        value, status, fix = _token_secret()
+        if status == "ok":
+            token, source = value.strip(), f"the {PINGGY_SECRET} secret"
+        else:
+            if status != "missing":
+                problem = fix
+                log(f"⚠ couldn't use the {PINGGY_SECRET} secret: {fix}")
+            token, source = saved or "", "the token saved in the old config"
+    _remember_secret(token)
+    log(f"   · pinggy token: from {source}" if token else "   · pinggy token: none (free tunnel)")
+    if problem and not token:
+        log("⚠ this will be a free tunnel: a random URL that expires after about 60 minutes.")
+    return token
+
+def _files_holding_a_token(tokens):
+    """Copies beside the config (.damaged-*, …) that still contain a token."""
+    folder, base = os.path.split(CONFIG_PATH)
+    found = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return found
+    for name in names:
+        if not name.startswith(base + "."):
+            continue
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if any(t and t in text for t in tokens) or re.search(r'"pinggy_token"\s*:\s*"[^"]', text):
+            found.append(os.path.join(folder, name))
+    return found
+
+def migrate_saved_token(cfg, secret):
+    """Call ONLY after the secret was read. Removes the token and `remember_token`
+    from the config and its .bak, nothing else. Returns notices for the panel."""
+    old = cfg["tunnel"].get("pinggy_token") or ""
+    notes, failed, damaged_main = [], [], False
+    for path in (CONFIG_PATH, CONFIG_PATH + ".bak"):
+        if (path == CONFIG_PATH and _CONFIG_STATE["blocked"]) or not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                saved = json.load(f)
+            tunnel = saved.get("tunnel") if isinstance(saved, dict) else None
+            if isinstance(tunnel, dict) and {"pinggy_token", "remember_token"} & set(tunnel):
+                old = old or tunnel.get("pinggy_token") or ""
+                tunnel.pop("pinggy_token", None)
+                tunnel.pop("remember_token", None)
+                _write_atomic(path, json.dumps(saved, indent=2))
+        except ValueError:
+            damaged_main = damaged_main or path == CONFIG_PATH    # already copied aside
+        except OSError as e:
+            failed.append(f"{path} ({type(e).__name__})")
+    _remember_secret(old)
+    if failed:
+        notes.append("Couldn't remove the saved pinggy token from " + ", ".join(failed)
+                     + ". Re-run the panel cell to try again.")
+    else:
+        cfg["tunnel"].pop("pinggy_token", None)
+        cfg["tunnel"].pop("remember_token", None)
+        if damaged_main:
+            try:
+                save_config(cfg)
+            except OSError as e:
+                notes.append(f"Couldn't rewrite the damaged config ({type(e).__name__}).")
+        if old and not _CONFIG_STATE["blocked"]:
+            note = (f"Removed the pinggy token saved in {CONFIG_PATH} and its .bak; it now "
+                    f"comes from the {PINGGY_SECRET} secret.")
+            if old.strip() != secret.strip():
+                note += " The saved token was DIFFERENT from the secret; the secret is used."
+            notes.append(note)
+    holding = _files_holding_a_token([old, secret.strip()])
+    if holding:
+        notes.append("These files still contain a pinggy token; delete them when you no "
+                     "longer need them: " + ", ".join(holding))
+    return notes
 
 # ---- step timing ------------------------------------------------------------
 # A Colab cold start is dominated by costs that are easy to mis-attribute: a
@@ -2021,35 +2157,25 @@ def probe_status():
     return state, detail
 
 # ---- tunnel -----------------------------------------------------------------
-TUNNEL_SECRET = "COMFY_PASSWORD"      # name of the Colab Secret
 TUNNEL_CHECK_TRIES, TUNNEL_CHECK_WAIT_S, TUNNEL_CHECK_TIMEOUT_S = 4, 2, 8
 
 class TunnelRefused(Exception):
     """A password was asked for and can't be guaranteed: no tunnel."""
 
 def _tunnel_credentials(user):
-    """{user: password} from the Colab Secret, or TunnelRefused saying how to fix it.
-    Main thread only (userdata asks the browser). The password is never stored."""
+    """{user: password} from the Colab Secret, or TunnelRefused saying how to fix
+    it. Uses the value the panel cell read; asks userdata (main thread only) just
+    when there is none. The password is never stored."""
     if not user or ":" in user:
         raise TunnelRefused("the username must not be empty or contain ':' — fix it in the Launch section.")
-    try:
-        from google.colab import userdata
-        password = userdata.get(TUNNEL_SECRET)
-    except Exception as e:
-        kind = type(e).__name__
-        if "NotFound" in kind:
-            fix = f"add a secret named {TUNNEL_SECRET} under 🔑 Secrets in the left sidebar"
-        elif "Access" in kind:
-            fix = f"turn on 'Notebook access' for {TUNNEL_SECRET} under 🔑 Secrets"
-        else:
-            fix = "Colab Secrets could not be read; try again, or untick 'Require a password'"
-        raise TunnelRefused(f"couldn't read the password ({kind}): {fix}.") from None
-    if not isinstance(password, str) or not password.strip():
-        raise TunnelRefused(f"the secret {TUNNEL_SECRET} is empty — set a password in 🔑 Secrets.")
-    _remember_secret(password)
+    result = _SECRET_CACHE.get(TUNNEL_SECRET) or read_secret(TUNNEL_SECRET)
+    password, status, fix = result
+    if status != "ok":
+        raise TunnelRefused(f"couldn't read the password ({status}): {fix}.")
     if ":" in password:
         raise TunnelRefused(f"the password in {TUNNEL_SECRET} contains ':', which basic auth "
-                            "can't carry — change it.")
+                            "can't carry — change it, then re-run the panel cell.")
+    _SECRET_CACHE[TUNNEL_SECRET] = result
     return {user: password}
 
 def _http_status(url, timeout):
@@ -2106,7 +2232,7 @@ def ensure_tunnel(token, log, set_url, auth_user=None):
     keeps running either way, so Reconnect tunnel is enough after fixing it.
     """
     global TUNNEL, TUNNEL_PROTECTED, TUNNEL_HAS_TOKEN
-    _remember_secret(token, 6)
+    _remember_secret(token)
     protect = auth_user is not None
     try:
         _kill_tunnel(log)          # close any leftover tunnel so the new one isn't rejected
@@ -2168,8 +2294,7 @@ def ensure_tunnel(token, log, set_url, auth_user=None):
                 "untick 'Require a password'.")
         if "already active" in str(e):
             log("  → a stale tunnel still holds this token. Close it under Active Tunnels "
-                "at https://dashboard.pinggy.io, or clear the token field to get a free "
-                "random URL for this session.")
+                "at https://dashboard.pinggy.io, or run the recovery notebook's tunnel cell.")
     except BaseException:
         if protect:
             _kill_tunnel(log)      # interrupted before the check finished
@@ -2245,6 +2370,17 @@ import ipywidgets as widgets
 from IPython.display import display
 
 cfg = load_config()
+
+# Secrets are read here, in a normal cell run. A secrets problem only ever adds a
+# notice: it must not stop the panel from rendering.
+_secrets = load_secrets(cfg["settings"].get("require_password", False))
+_token_value, _token_status, _token_fix = _secrets[PINGGY_SECRET]
+_token_notes = []
+if _token_status == "ok":
+    try:
+        _token_notes = migrate_saved_token(cfg, _token_value)
+    except Exception as e:
+        _token_notes = [f"Couldn't tidy the saved token ({type(e).__name__})."]
 _guard = {"on": False, "reset": False}   # re-entrancy guards for observers
 
 # Made here, shown in 07 · Config: ui_save() writes to both, from any section.
@@ -2597,10 +2733,28 @@ sec_models = widgets.VBox([
 
 # ---------- 05 Launch & tunnel ----------
 pinggy_token = widgets.Password(
-    value=(cfg["tunnel"].get("pinggy_token", "") if cfg["tunnel"].get("remember_token", True) else ""),
-    description="Pinggy token:", style={"description_width": "initial"}, layout={"width": "420px"})
-pinggy_remember = widgets.Checkbox(value=cfg["tunnel"].get("remember_token", True),
-                                   description="Remember token in config", indent=False)
+    value="", placeholder="empty = use the PINGGY_TOKEN secret",
+    description="Pinggy token (this session only):",
+    style={"description_width": "initial"}, layout={"width": "480px"})
+token_note = widgets.HTML("")
+
+def _show_token_note():
+    """What the owner needs to do about secrets, and what was just done. Never
+    shows a value."""
+    notes = list(_token_notes)
+    if _token_status not in ("ok", "missing"):
+        notes.append(f"{PINGGY_SECRET}: {_token_fix}.")
+    if cfg["tunnel"].get("pinggy_token") and _token_status != "ok":
+        notes.append(
+            f"Your saved pinggy token still works, but move it to Colab Secrets: open 🔑 Secrets "
+            f"in the left sidebar, add {PINGGY_SECRET} (copy the value from {CONFIG_PATH}), turn "
+            f"on Notebook access, then re-run this panel cell.")
+    password = _secrets.get(TUNNEL_SECRET)
+    if password and password[1] != "ok" and cfg["settings"].get("require_password"):
+        notes.append(f"Tunnel password: {password[2]}.")
+    token_note.value = "".join(
+        f"<div style='color:#fbbf24;font-size:12px'>⚠ {_html.escape(redact(n))}</div>" for n in notes)
+_show_token_note()
 launch_btn  = widgets.Button(description="Launch ComfyUI", button_style="success", icon="play")
 restart_btn = widgets.Button(description="Restart", icon="refresh", disabled=True)
 stop_btn    = widgets.Button(description="Stop", button_style="danger", icon="stop", disabled=True)
@@ -2629,7 +2783,8 @@ pw_help = widgets.HTML(
     "<span class='cc-help' onclick=\"this.classList.toggle('open')\">&#9432;"
     "<span class='cc-pop'>"
     "Puts basic auth on the pinggy tunnel. The password is read from a Colab Secret when "
-    "the tunnel is opened; it is never saved or shown here.<br><br>"
+    "this panel cell runs (or at the first connect); it is never saved or shown here. "
+    "After changing the secret, re-run the panel cell.<br><br>"
     "1. Open <b>🔑 Secrets</b> in the left sidebar.<br>"
     "2. Add <code>COMFY_PASSWORD</code> (no <code>:</code> in it or in the username).<br>"
     "3. Turn on <b>Notebook access</b> for it.<br>"
@@ -2638,17 +2793,7 @@ pw_help = widgets.HTML(
     "no tunnel is left open."
     "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
 
-def _token_change(c):
-    if pinggy_remember.value:
-        cfg["tunnel"]["pinggy_token"] = c["new"]; ui_save()
-    refresh_status()
-pinggy_token.observe(_token_change, names="value")
-def _remember_change(c):
-    cfg["tunnel"]["remember_token"] = c["new"]
-    cfg["tunnel"]["pinggy_token"] = pinggy_token.value if c["new"] else ""
-    ui_save()
-    refresh_status()
-pinggy_remember.observe(_remember_change, names="value")
+pinggy_token.observe(lambda c: refresh_status(), names="value")     # never saved
 
 def _keep_change(c):
     cfg["settings"]["keep_alive"] = c["new"]; ui_save(); refresh_status()
@@ -2805,9 +2950,12 @@ def _launch_job(fn):
     finally:
         _unlock_panel()
 
+def _connect_token():
+    return pinggy_token_for_tunnel(pinggy_token.value, cfg["tunnel"].get("pinggy_token"), launch_log)
+
 def _start():
     pw_note.value = ""
-    launch_comfy(pinggy_token.value.strip(), launch_log, set_status, set_url,
+    launch_comfy(_connect_token(), launch_log, set_status, set_url,
                  _wanted_frontend(), ngx_on.value, keep_on.value, _wanted_auth())
 
 def _do_launch(_):
@@ -2831,7 +2979,7 @@ def _reconnect_now():
         launch_log("⚠ :8188 isn't answering — there is nothing to tunnel to.")
         return
     pw_note.value = ""
-    ensure_tunnel(pinggy_token.value.strip(), launch_log, set_url, _wanted_auth())
+    ensure_tunnel(_connect_token(), launch_log, set_url, _wanted_auth())
 def _reconnect(_):
     _launch_job(_reconnect_now)
 reconnect_btn.on_click(_reconnect)
@@ -2844,7 +2992,11 @@ check_btn.on_click(_check)
 
 refresh_status()     # also right after re-running this cell
 sec_launch = widgets.VBox([
-    pinggy_token, pinggy_remember,
+    pinggy_token,
+    widgets.HTML("<small>Leave it empty to use the <code>PINGGY_TOKEN</code> Colab Secret: "
+                 "🔑 Secrets in the left sidebar → add it → turn on Notebook access → re-run "
+                 "this cell. Secrets are read when this cell runs.</small>"),
+    token_note,
     widgets.HBox([pw_on, pw_help, pw_user]), pw_note,
     widgets.HBox([fe_on, fe_help, fe_ver]),
     widgets.HBox([ngx_on, ngx_help]),
@@ -2890,8 +3042,12 @@ def _arm():
     _reset_armed["on"] = True
     cfg_reset.description = "Confirm reset"
     cfg_cancel.layout.display = ""
-    warning = ("Every setting, pack and model entry goes back to the default and the pinggy "
-               "token is cleared. A backup (without the token) is made first.")
+    warning = ("Every setting, pack and model entry goes back to the default. The token field "
+               "and any pinggy token saved in the config are cleared; Colab Secrets are not "
+               "touched. A backup (without the token) is made first.")
+    if cfg["tunnel"].get("pinggy_token"):
+        warning += (f" <b>Your saved token is not in Colab Secrets yet: add {PINGGY_SECRET} "
+                    "first if you want to keep it.</b>")
     if pw_on.value:
         warning += " <b>This also turns the tunnel password OFF.</b>"
     reset_note.value = f"<small style='color:#fbbf24'>{warning}</small>"
@@ -2928,8 +3084,7 @@ def _reset(_):
         pw_user.value    = fresh["settings"]["tunnel_user"]
         tail_n.value     = fresh["settings"]["tail_lines"]
         pip_text.value   = fresh["extra_pip"]
-        pinggy_token.value    = ""      # before "remember", whose observer copies it back
-        pinggy_remember.value = fresh["tunnel"]["remember_token"]
+        pinggy_token.value = ""
     finally:
         _guard["reset"] = False
     cfg = default_config()
@@ -2937,9 +3092,10 @@ def _reset(_):
     CONFIG_NOTICES.clear()
     _show_notices()
     ui_save()
+    _show_token_note(); _show_token_storage()
     build_packs(); build_models()
     refresh_status()
-    note = "Reset done." + (f" Backup: <code>{_html.escape(backup)}</code>" if backup else "")
+    note = "Reset done. Colab Secrets were not touched." + (f" Backup: <code>{_html.escape(backup)}</code>" if backup else "")
     if TUNNEL is not None:
         note += " The open tunnel is unchanged until you press Reconnect tunnel."
     _disarm(f"<small style='color:#4ade80'>{note}</small>")
@@ -2948,11 +3104,19 @@ cfg_cancel.on_click(lambda _: _disarm())
 
 notice_html = widgets.HTML("")
 _show_notices()
+token_storage = widgets.HTML("")
+
+def _show_token_storage():
+    token_storage.value = (
+        "<small>⚠ This file still holds a pinggy token (masked in the view above) until the "
+        "<code>PINGGY_TOKEN</code> secret is read.</small>"
+        if cfg["tunnel"].get("pinggy_token") else
+        "<small>The pinggy token is not stored here: it comes from the <code>PINGGY_TOKEN</code> "
+        "Colab Secret.</small>")
+_show_token_storage()
 sec_cfg = widgets.VBox([
     widgets.HTML(f"<b>Auto-saved to</b> <code>{CONFIG_PATH}</code>"),
-    widgets.HBox([saved_tag, cfg_reset, cfg_cancel]), reset_note, cfg_view,
-    widgets.HTML("<small>⚠ The Pinggy token is stored in this file on your Drive (masked in "
-                 "the view above).</small>")])
+    widgets.HBox([saved_tag, cfg_reset, cfg_cancel]), reset_note, cfg_view, token_storage])
 
 # ---------- assemble ----------
 # Custom collapsible card. The header is an HTML widget with an inline onclick

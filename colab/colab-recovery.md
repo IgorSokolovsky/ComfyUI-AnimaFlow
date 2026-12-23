@@ -51,6 +51,32 @@ except ImportError:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pinggy"])
     import pinggy
 
+def _pinggy_token():
+    """(token, where from). The PINGGY_TOKEN secret first, then a token an older
+    launcher saved in its config. Standalone: needs no launcher cell."""
+    try:
+        from google.colab import userdata
+        value = (userdata.get("PINGGY_TOKEN") or "").strip()
+        if value:
+            return value, "the PINGGY_TOKEN secret"
+    except Exception as e:
+        if "NotFound" not in type(e).__name__:
+            print(f"couldn't read the PINGGY_TOKEN secret ({type(e).__name__}) - under "
+                  "Secrets in the left sidebar, turn on Notebook access for it")
+    try:
+        with open("/content/drive/MyDrive/ComfyUI/launcher_config.json") as f:
+            value = (json.load(f).get("tunnel") or {}).get("pinggy_token", "") or ""
+        if value:
+            return value, "the launcher config"
+    except Exception as e:
+        print(f"could not read the launcher config ({type(e).__name__})")
+    return "", ""
+
+token, token_source = _pinggy_token()
+
+def _clean(error):
+    return str(error).replace(token, "••••") if token else str(error)
+
 # 1) Close a tunnel owned by THIS runtime, if the launcher backend cell has run.
 try:
     _t = TUNNEL
@@ -63,7 +89,7 @@ if _t is not None:
             try:
                 _fn(); print(f"tunnel.{_m}() ok")
             except Exception as e:
-                print(f"tunnel.{_m}() error: {e}")
+                print(f"tunnel.{_m}() error: {_clean(e)}")
     TUNNEL = None
 else:
     print("no tunnel object in this runtime")
@@ -71,17 +97,11 @@ else:
 # 2) Release a STALE tunnel left by a dead runtime: nothing local can close it, so
 #    take the token over with force=True (drops the old one), then close the
 #    replacement we just made. Net effect: the token is free again.
-CFG = "/content/drive/MyDrive/ComfyUI/launcher_config.json"
-try:
-    with open(CFG) as f:
-        token = (json.load(f).get("tunnel") or {}).get("pinggy_token", "") or ""
-except Exception as e:
-    token = ""
-    print("could not read token from config:", e)
-
 if not token:
-    print("no stored token - free/random tunnels die with their runtime, nothing to release")
+    print("no pinggy token (no PINGGY_TOKEN secret and none saved in the config) - "
+          "free/random tunnels die with their runtime, nothing to release")
 else:
+    print(f"using the pinggy token from {token_source}")
     try:
         _tmp = pinggy.start_tunnel(forwardto="localhost:8188", token=token, force=True)
         time.sleep(2)
@@ -91,7 +111,7 @@ else:
                 _fn(); print(f"takeover tunnel.{_m}() ok"); break
         print("token released - Launch will work again")
     except Exception as e:
-        print("force-release failed:", e)
+        print("force-release failed:", _clean(e))
         print("  -> close it under Active Tunnels at https://dashboard.pinggy.io")
 ```
 

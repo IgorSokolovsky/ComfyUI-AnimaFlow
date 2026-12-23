@@ -421,16 +421,14 @@
       <p class="hint">Starts ComfyUI in the background and opens a Pinggy tunnel. The status pill up top tracks the live server.</p>
       <div class="row">
         <div class="field">
-          <label class="field-label">Pinggy token</label>
-          <input class="text" id="pinggy-token" type="password" placeholder="paste token (blank = free random URL)">
+          <label class="field-label">Pinggy token (this session only)</label>
+          <input class="text" id="pinggy-token" type="password" placeholder="empty = use the PINGGY_TOKEN secret">
         </div>
       </div>
-      <div class="row">
-        <label class="toggle-tail"><input type="checkbox" id="pinggy-remember" checked> Remember token in config</label>
-      </div>
+      <p class="hint">Leave it empty to use the <code>PINGGY_TOKEN</code> Colab Secret: &#128273; Secrets in the left sidebar &rarr; add it &rarr; turn on Notebook access &rarr; re-run the panel cell. Secrets are read when that cell runs.</p>
       <div class="row">
         <label class="toggle-tail"><input type="checkbox" id="pw-on"> Require a password</label>
-        <span class="help" onclick="this.classList.toggle('open')">&#9432;<span class="pop">Puts basic auth on the pinggy tunnel. The password is read from a Colab Secret when the tunnel is opened; it is never saved or shown here.<br><br>1. Open <b>&#128273; Secrets</b> in the left sidebar.<br>2. Add <code>COMFY_PASSWORD</code> (no <code>:</code> in it or in the username).<br>3. Turn on <b>Notebook access</b> for it.<br>4. Tick the box, then <b>Launch</b> or <b>Reconnect tunnel</b>.<br><br>The launcher checks that the URL answers 401 without the password. If it can't, no tunnel is left open.</span></span>
+        <span class="help" onclick="this.classList.toggle('open')">&#9432;<span class="pop">Puts basic auth on the pinggy tunnel. The password is read from a Colab Secret when the panel cell runs (or at the first connect); it is never saved or shown here. After changing the secret, re-run the panel cell.<br><br>1. Open <b>&#128273; Secrets</b> in the left sidebar.<br>2. Add <code>COMFY_PASSWORD</code> (no <code>:</code> in it or in the username).<br>3. Turn on <b>Notebook access</b> for it.<br>4. Tick the box, then <b>Launch</b> or <b>Reconnect tunnel</b>.<br><br>The launcher checks that the URL answers 401 without the password. If it can't, no tunnel is left open.</span></span>
         <label>Username: <input class="text" id="pw-user" type="text" value="comfy" style="width:150px"></label>
         <small id="pw-note" style="color:var(--warn)"></small>
       </div>
@@ -499,7 +497,7 @@
       </div>
       <p class="hint" id="cfg-reset-note" style="color:var(--warn)"></p>
       <textarea class="text" id="cfg-json" readonly style="min-height:220px"></textarea>
-      <p class="hint" style="margin-top:12px">⚠ The Pinggy token is stored in this file on your Drive. Untick <b>remember token</b> in Launch if you'd rather not persist it.</p>
+      <p class="hint" style="margin-top:12px">The pinggy token is not stored here: it comes from the <code>PINGGY_TOKEN</code> Colab Secret.</p>
     </div>
   </details>
 
@@ -586,7 +584,7 @@
       { folder: 'models/upscale_models', file: '4x_NMKD-Siax_200k.pth', url: 'https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/4x_NMKD-Siax_200k.pth', enabled: true },
       { folder: 'models/text_encoders', file: 'qwen_3_06b_base.safetensors', url: 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', enabled: true },
     ],
-    tunnel: { pinggy_token: '', remember_token: true },
+    tunnel: {},
   });
 
   let cfg;
@@ -848,14 +846,6 @@
   });
 
   /* ---------------- 05 Launch & Tunnel ---------------- */
-  $('pinggy-token').addEventListener('input', e => {
-    if (cfg.tunnel.remember_token) { cfg.tunnel.pinggy_token = e.target.value; save(); }
-  });
-  $('pinggy-remember').addEventListener('change', e => {
-    cfg.tunnel.remember_token = e.target.checked;
-    cfg.tunnel.pinggy_token = e.target.checked ? $('pinggy-token').value : '';
-    save();
-  });
   $('keep-on').addEventListener('change', e => { cfg.settings.keep_alive = e.target.checked; save(); });
   const passwordChanged = () => {
     save();
@@ -980,7 +970,7 @@
       resetArmed = true;
       $('cfg-reset').textContent = 'Confirm reset';
       $('cfg-cancel').style.display = '';
-      $('cfg-reset-note').textContent = 'Every setting, pack and model entry goes back to the default and the pinggy token is cleared. A backup (without the token) is made first.' +
+      $('cfg-reset-note').textContent = 'Every setting, pack and model entry goes back to the default. The token field and any saved pinggy token are cleared; Colab Secrets are not touched. A backup (without the token) is made first.' +
         (cfg.settings.require_password ? ' This also turns the tunnel password OFF.' : '');
       return;
     }
@@ -1006,8 +996,7 @@
     $('keep-on').checked = !!cfg.settings.keep_alive;
     $('pw-on').checked = !!cfg.settings.require_password;
     $('pw-user').value = cfg.settings.tunnel_user ?? 'comfy';
-    $('pinggy-remember').checked = cfg.tunnel.remember_token !== false;
-    $('pinggy-token').value = cfg.tunnel.remember_token !== false ? (cfg.tunnel.pinggy_token || '') : '';
+    $('pinggy-token').value = '';
   }
 
   /* ---------------- init ---------------- */

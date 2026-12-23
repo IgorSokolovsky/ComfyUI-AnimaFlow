@@ -108,16 +108,29 @@ class NotebookAccessError(Exception):
 
 
 class Secrets:
-    value = None            # str, or an exception instance to raise
+    """google.colab.userdata: name -> str, or an exception instance to raise."""
+
+    def __init__(self, values):
+        self.values, self.calls = dict(values), []
+
+    @property
+    def value(self):
+        return self.values.get("COMFY_PASSWORD")
+
+    @value.setter
+    def value(self, new):              # the tunnel password
+        self.values["COMFY_PASSWORD"] = new
 
     def get(self, name):
-        assert name == "COMFY_PASSWORD"
+        assert name in ("COMFY_PASSWORD", "PINGGY_TOKEN"), name
         assert threading.current_thread() is threading.main_thread()
-        if isinstance(self.value, BaseException):
-            raise self.value
-        if self.value is None:
+        self.calls.append(name)
+        value = self.values.get(name)
+        if isinstance(value, BaseException):
+            raise value
+        if value is None:
             raise SecretNotFoundError(name)
-        return self.value
+        return value
 
 
 class Tunnel:
@@ -187,7 +200,8 @@ def cell_sources():
 class Env:
     """The launcher, loaded into a fresh temp tree. `cells=3` builds the panel."""
 
-    def __init__(self, cells=2, config=None, raw_config=None):
+    def __init__(self, cells=2, config=None, raw_config=None, secrets=None, colab_secrets=True,
+                 bak=None):
         self.root = Path(tempfile.mkdtemp(prefix="launcher_test_"))
         atexit.register(shutil.rmtree, self.root, ignore_errors=True)
         self.drive_dir, self.comfy = self.root / "drive", self.root / "ComfyUI"
@@ -197,11 +211,15 @@ class Env:
             raw_config = json.dumps(config)
         if raw_config is not None:
             self.config_path.write_text(raw_config, encoding="utf-8")
+        if bak is not None:
+            (self.drive_dir / "launcher_config.json.bak").write_text(json.dumps(bak))
 
-        self.secrets, self.pinggy = Secrets(), Pinggy()
+        self.secrets, self.pinggy = Secrets(secrets or {}), Pinggy()
         google, colab = types.ModuleType("google"), types.ModuleType("google.colab")
         colab.drive = types.SimpleNamespace(mount=lambda *a, **k: None)
-        colab.userdata, google.colab = self.secrets, colab
+        google.colab = colab
+        if colab_secrets:                   # without it, importing userdata fails
+            colab.userdata = self.secrets
         ipython, display = types.ModuleType("IPython"), types.ModuleType("IPython.display")
         display.display, ipython.display = (lambda *a: None), display
         sys.modules.update({"google": google, "google.colab": colab, "pinggy": self.pinggy,
@@ -348,6 +366,10 @@ def cells_compile_and_outputs_are_in_sync():
     for i, src in enumerate(sources):
         compile(src, f"cell{i + 1}", "exec")
         assert src.startswith("#@title"), i
+    preamble, cells = build_colab_md.split_cells(
+        (REPO / "colab" / "colab_recovery_cells.py").read_text(encoding="utf-8").splitlines(True))
+    assert (REPO / "colab" / "colab-recovery.md").read_text(encoding="utf-8") == \
+        build_colab_md.render("ComfyUI · Colab recovery", "colab_recovery_cells.py", preamble, cells)
     nb = json.loads((REPO / "colab" / "ComfyUI Launcher.ipynb").read_text(encoding="utf-8"))
     code = nb["cells"]
     assert ["".join(c["source"]) for c in code] == sources, "notebook out of date: re-run the builder"
@@ -967,7 +989,7 @@ def reset_takes_two_clicks_backs_up_and_clears_the_token():
         token = "tok_SECRET_123456"
         e = Env(cells=3, config={"tunnel": {"pinggy_token": token, "remember_token": remember},
                                  "settings": {"require_password": True}, "extra_pip": "mine"})
-        e["pinggy_token"].value = token
+        e["pinggy_token"].value = "typed_token_123"
         e["cfg_reset"].click()
         assert e["cfg"]["extra_pip"] == "mine" and "password OFF" in e["reset_note"].value
         e["cfg_cancel"].click()
@@ -975,7 +997,9 @@ def reset_takes_two_clicks_backs_up_and_clears_the_token():
         assert e["cfg"]["extra_pip"] == "mine", "cancel must disarm"
         e["cfg_reset"].click()
         saved = json.loads(e.config_path.read_text())
-        assert saved["extra_pip"] != "mine" and saved["tunnel"]["pinggy_token"] == "", remember
+        assert saved["extra_pip"] != "mine" and saved["tunnel"] == {}, remember
+        assert "Secrets were not touched" in e["reset_note"].value
+        assert token not in (e.drive_dir / "launcher_config.json.bak").read_text()
         assert e["pinggy_token"].value == "" and e["pw_on"].value is False
         backups = list(e.drive_dir.glob("launcher_config.json.before-reset-*"))
         assert backups and json.loads(backups[0].read_text())["extra_pip"] == "mine"
@@ -1253,6 +1277,227 @@ def the_password_check_sends_nothing_and_follows_no_redirect():
         server.shutdown()
         server.server_close()
     assert [p for p, _ in seen] == ["/401", "/200", "/302"] and all(a is None for _, a in seen)
+
+
+# ---- the pinggy token lives in Colab Secrets --------------------------------
+SAVED, SECRET, TYPED = "savedTok_111111", "secretTok_222222", "typedTok_333333"
+
+
+def old_config(token=SAVED, remember=True):
+    return {"tunnel": {"pinggy_token": token, "remember_token": remember},
+            "extra_pip": "mine", "settings": {"tail_lines": 77}, "unknown_key": {"keep": [1]}}
+
+
+def widget_text(e, skip=("pinggy_token",)):
+    out = []
+    for name, value in e.ns.items():
+        if isinstance(value, Widget) and name not in skip:
+            out.append(str(value.value))
+        elif type(value).__name__ == "LogBox":
+            out.append(value.w.value)
+    return "\n".join(out)
+
+
+def clicked_token(e):
+    """Press Reconnect on a running server; the token pinggy was given."""
+    running(e, tunnel=False)
+    e["reconnect_btn"].click()
+    e["launch_log"].flush()
+    return e.pinggy.calls[-1]["token"]
+
+
+@test
+def token_priority_is_typed_secret_saved_none():
+    for typed, secrets, config, expected, source in [
+        (TYPED, {"PINGGY_TOKEN": SECRET}, old_config(), TYPED, "field in this panel"),
+        ("", {"PINGGY_TOKEN": SECRET + "\n"}, None, SECRET, "PINGGY_TOKEN secret"),
+        ("", {}, old_config(), SAVED, "old config"),
+        ("", {}, None, "", "none (free tunnel)"),
+    ]:
+        e = Env(cells=3, secrets=secrets, config=config)
+        e["pinggy_token"].value = typed
+        assert clicked_token(e) == expected, source
+        assert source in e["launch_log"].w.value, e["launch_log"].w.value
+        for token in (SAVED, SECRET, TYPED):
+            assert token not in widget_text(e), (source, token)
+        assert ("60 minutes" in e["url_html"].value) is (not expected)
+
+
+@test
+def the_token_field_starts_empty_and_is_never_saved():
+    for secrets, config in ({"PINGGY_TOKEN": SECRET}, None), ({}, old_config()):
+        e = Env(cells=3, secrets=secrets, config=config)
+        assert e["pinggy_token"].value == "" and "pinggy_remember" not in e.ns
+        e["pinggy_token"].value = TYPED
+        e["pip_text"].value = "save now"
+        clicked_token(e)
+        for path in e.drive_dir.glob("launcher_config*"):
+            assert TYPED not in path.read_text() and SECRET not in path.read_text(), path
+
+
+@test
+def migration_removes_only_the_token_from_both_files():
+    for secret in (SAVED, SECRET):
+        other = dict(old_config(), extra_pip="older")
+        e = Env(cells=3, secrets={"PINGGY_TOKEN": secret}, config=old_config(), bak=other)
+        for path, want in ((e.config_path, old_config()), (Path(f"{e.config_path}.bak"), old_config())):
+            saved = json.loads(path.read_text())
+            want["tunnel"] = {}
+            assert saved == want, (path, saved)
+        note = e["token_note"].value
+        assert "Removed the pinggy token" in note and ("DIFFERENT" in note) is (secret != SAVED)
+        assert SAVED not in widget_text(e) and SECRET not in widget_text(e)
+        assert not list(e.drive_dir.glob("*.tmp"))
+        e["pip_text"].value = "later save"
+        assert SAVED not in e.config_path.read_text()
+
+
+@test
+def migration_waits_for_a_readable_secret():
+    for secret, warns in [(None, False), ("", True), ("  ", True),
+                          (NotebookAccessError("x"), True), (TimeoutError("x"), True),
+                          (RuntimeError("leaky " + SECRET), True)]:
+        e = Env(cells=3, secrets={"PINGGY_TOKEN": secret} if secret is not None else {},
+                config=old_config())
+        assert json.loads(e.config_path.read_text())["tunnel"]["pinggy_token"] == SAVED, secret
+        note = e["token_note"].value
+        assert "PINGGY_TOKEN" in note and str(e.config_path) in note and "re-run" in note
+        assert SAVED not in widget_text(e) and SECRET not in widget_text(e), secret
+        assert ("PINGGY_TOKEN:" in note) is warns, (secret, note)
+        assert clicked_token(e) == SAVED
+
+
+@test
+def no_secret_and_nothing_saved_is_quiet_but_a_denial_is_not():
+    e = Env(cells=3)
+    assert not e["token_note"].value
+    assert clicked_token(e) == "" and "⚠ couldn't" not in e["launch_log"].w.value
+    e = Env(cells=3, secrets={"PINGGY_TOKEN": NotebookAccessError("x")})
+    assert "Notebook access" in e["token_note"].value
+    assert clicked_token(e) == ""
+    shown = e["launch_log"].w.value
+    assert "Notebook access" in shown and "expires after about 60 minutes" in shown
+
+
+@test
+def the_panel_renders_outside_colab():
+    for config in (None, old_config()):
+        e = Env(cells=3, config=config, colab_secrets=False)
+        assert "outside Colab" in e["token_note"].value and "panel" in e.ns
+        assert clicked_token(e) == (SAVED if config else "")
+
+
+@test
+def secrets_are_read_by_the_panel_cell_not_by_the_button():
+    for secrets in ({"PINGGY_TOKEN": SECRET, "COMFY_PASSWORD": "pw-one-111"}, {"COMFY_PASSWORD": "pw-one-111"}):
+        e = Env(cells=3, secrets=secrets, config={"settings": {"require_password": True}})
+        assert sorted(e.secrets.calls) == ["COMFY_PASSWORD", "PINGGY_TOKEN"]
+        e.secrets.calls.clear()
+        clicked_token(e)
+        assert not e.secrets.calls, e.secrets.calls
+        assert e.pinggy.calls[-1]["basicauth"] == {"comfy": "pw-one-111"}
+    e = Env(cells=3)                              # box off: the password isn't read
+    assert e.secrets.calls == ["PINGGY_TOKEN"]
+    e.secrets.value = "pw-late-222"               # ticked later: read at first connect
+    e["pw_on"].value = True
+    clicked_token(e)
+    e["reconnect_btn"].click()
+    assert e.secrets.calls.count("COMFY_PASSWORD") == 1
+
+
+def rerun_panel(e):
+    exec(compile(cell_sources()[2], "cell3", "exec"), e.ns)
+    e["STALE_CLICK_S"] = 0
+
+
+@test
+def a_rerun_forgets_a_removed_or_denied_password():
+    for gone in (None, NotebookAccessError("x"), ""):
+        e = Env(cells=3, secrets={"COMFY_PASSWORD": "pw-one-111"},
+                config={"settings": {"require_password": True}})
+        clicked_token(e)
+        first = e.pinggy.tunnels[-1]
+        e.secrets.value = gone
+        rerun_panel(e)
+        e.pinggy.calls.clear()
+        e["reconnect_btn"].click()
+        e["launch_log"].flush()
+        assert not e.pinggy.calls and first.stopped and e["TUNNEL"] is None, gone
+        assert "no tunnel" in e["launch_log"].w.value
+        assert "Tunnel password" in e["token_note"].value
+        e.secrets.value = "pw-two-222"
+        e["reconnect_btn"].click()
+        assert e.pinggy.calls[-1]["basicauth"] == {"comfy": "pw-two-222"}
+
+
+@test
+def copies_that_still_hold_a_token_are_named_not_touched():
+    raw = '{"tunnel": {"pinggy_token": "' + SAVED + '"'            # damaged
+    e = Env(cells=3, raw_config=raw, bak=old_config(), secrets={"PINGGY_TOKEN": SECRET})
+    damaged = list(e.drive_dir.glob("*.damaged-*"))
+    assert damaged and damaged[0].read_text() == raw
+    assert str(damaged[0]) in e["token_note"].value and SAVED not in e["token_note"].value
+    assert SAVED not in e.config_path.read_text()
+    assert SAVED not in Path(f"{e.config_path}.bak").read_text()
+    rerun_panel(e)                                     # still named next time
+    assert str(damaged[0]) in e["token_note"].value
+
+
+@test
+def every_token_source_is_redacted():
+    for secrets, config, typed, token in [
+        ({"PINGGY_TOKEN": SECRET}, None, "", SECRET), ({}, old_config(), "", SAVED),
+        ({}, None, TYPED, TYPED),
+    ]:
+        e = Env(cells=3, secrets=secrets, config=config)
+        e["pinggy_token"].value = typed
+        e.pinggy.errors = [RuntimeError(f"token {token} is already active")]
+        running(e, tunnel=False)
+        e["reconnect_btn"].click()
+        e["launch_log"].flush()
+        assert "already active" in e["launch_log"].w.value and token not in widget_text(e)
+
+
+# ---- the recovery cell ------------------------------------------------------
+def run_recovery(secret, config, pinggy_error=None):
+    e = Env(secrets={"PINGGY_TOKEN": secret} if secret is not None else {})
+    path = REPO / "colab" / "colab_recovery_cells.py"
+    if os.environ.get("RECOVERY_SRC"):
+        path = Path(os.environ["RECOVERY_SRC"])
+    _, cells = build_colab_md.split_cells(path.read_text(encoding="utf-8").splitlines(True))
+    cfg = e.root / "recovery_config.json"
+    if config is not None:
+        cfg.write_text(json.dumps(config))
+    source = "\n".join(cells[0]["body"]).replace(
+        '"/content/drive/MyDrive/ComfyUI/launcher_config.json"', repr(str(cfg)))
+    if pinggy_error:
+        e.pinggy.errors = [pinggy_error]
+    real_sleep, time_module = __import__("time").sleep, __import__("time")
+    time_module.sleep = lambda s: None
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            exec(compile(source, "recovery", "exec"), {"__name__": "recovery"})
+    finally:
+        time_module.sleep = real_sleep
+    return e.pinggy.calls, out.getvalue()
+
+
+@test
+def recovery_uses_the_secret_then_the_config():
+    for secret, config, token, words in [
+        (SECRET, old_config(), SECRET, "PINGGY_TOKEN secret"),
+        (None, old_config(), SAVED, "launcher config"),
+        (NotebookAccessError("x"), old_config(), SAVED, "Notebook access"),
+        (SECRET, None, SECRET, "PINGGY_TOKEN secret"),
+        (None, {"tunnel": {}}, None, "no pinggy token"),
+        (None, None, None, "no pinggy token"),
+    ]:
+        calls, out = run_recovery(secret, config)
+        assert [c["token"] for c in calls] == ([token] if token else []), (secret, config, out)
+        assert words in out and SECRET not in out and SAVED not in out, out
+    calls, out = run_recovery(SECRET, None, RuntimeError(f"bad token {SECRET}"))
+    assert "force-release failed" in out and SECRET not in out
 
 
 def main() -> int:

@@ -114,7 +114,7 @@ def render(
             f"[`{notebook}`]({quoted}) is the **ready-to-use notebook** — the same three cells, "
             "already assembled. Download it and use *File → Upload notebook* in Colab (or open it "
             "from Drive), then run the cells top to bottom. It ships with **no saved outputs and no "
-            "credentials**: the token field is blank and you fill it in yourself."
+            "credentials**: the pinggy token comes from a Colab Secret named `PINGGY_TOKEN`."
         )
         out.append("")
         out.append(
