@@ -462,7 +462,7 @@ DEFAULT_CONFIG = {
                  "comfy_ref_mode": "master", "comfy_ref": "v0.28.3",
                  "frontend_override": False,
                  "frontend_version": "Comfy-Org/ComfyUI_frontend@1.48.5",
-                 "ngx_unsigned_load": False, "keep_alive": False,
+                 "ngx_unsigned_load": False,
                  "require_password": False, "tunnel_user": "comfy"},
     "node_packs": [
         {"name": "ComfyUI-AnimaFlow",             "url": "https://github.com/IgorSokolovsky/ComfyUI-AnimaFlow.git",    "enabled": True},
@@ -539,6 +539,7 @@ def _build_config(saved):
     cfg["models"], cfg["_seen_default_models"] = _merge_list(
         saved.get("models", []), DEFAULT_CONFIG["models"],
         _model_key, saved.get("_seen_default_models", []))
+    cfg["settings"].pop("keep_alive", None)     # removed feature; older configs have it
     for m in cfg["models"]:
         m["url"] = _DEAD_MODEL_URLS.get(m.get("url"), m.get("url"))
     return cfg
@@ -713,19 +714,18 @@ def load_secrets(want_password):
             _SECRET_CACHE[TUNNEL_SECRET] = result
     return results
 
-def pinggy_token_for_tunnel(typed, saved, log):
-    """The token to connect with: typed in the panel, else the secret, else one
-    saved by an older launcher, else "" (free tunnel). Logs the source only."""
-    token, source, problem = (typed or "").strip(), "the field in this panel (this session only)", None
-    if not token:
-        value, status, fix = _token_secret()
-        if status == "ok":
-            token, source = value.strip(), f"the {PINGGY_SECRET} secret"
-        else:
-            if status != "missing":
-                problem = fix
-                log(f"⚠ couldn't use the {PINGGY_SECRET} secret: {fix}")
-            token, source = saved or "", "the token saved in the old config"
+def pinggy_token_for_tunnel(saved, log):
+    """The token to connect with: the secret, else one saved by an older launcher,
+    else "" (free tunnel). Logs the source only."""
+    problem = None
+    value, status, fix = _token_secret()
+    if status == "ok":
+        token, source = value.strip(), f"the {PINGGY_SECRET} secret"
+    else:
+        if status != "missing":
+            problem = fix
+            log(f"⚠ couldn't use the {PINGGY_SECRET} secret: {fix}")
+        token, source = saved or "", "the token saved in the old config"
     _remember_secret(token)
     log(f"   · pinggy token: from {source}" if token else "   · pinggy token: none (free tunnel)")
     if problem and not token:
@@ -1893,7 +1893,7 @@ def _kill_orphan_comfy(log):
     return freed
 
 def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=False,
-                 keep_alive=False, auth_user=None):
+                 auth_user=None):
     """Start ComfyUI and wait (SYNCHRONOUSLY) until :8188 answers, then open the
     tunnel. Synchronous on purpose: in Colab, log lines only stream to the browser
     during blocking main-thread execution — an asyncio/thread waiter would run
@@ -1904,11 +1904,10 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
     (see `ensure_tunnel`) instead of needing a restart.
 
     `auth_user`: None = open tunnel; a string = password required (ensure_tunnel).
-    `keep_alive`: stay on the main thread afterwards (keep_alive_loop)."""
+    """
     stage = {"at": "pre"}          # pre → boot → up: what an interrupt may kill
     try:
-        _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned,
-                keep_alive, auth_user)
+        _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned, auth_user)
     except KeyboardInterrupt:
         if stage["at"] == "up" or (stage["at"] == "pre" and comfy_running()):
             log("■ interrupted — ComfyUI is still running. Use Check status / Reconnect tunnel.")
@@ -1922,8 +1921,7 @@ def launch_comfy(token, log, set_status, set_url, frontend="", ngx_unsigned=Fals
         log(f"✗ launch failed: {redact(f'{type(e).__name__}: {e}')}")
         set_status("error")
 
-def _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned,
-            keep_alive, auth_user):
+def _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned, auth_user):
     global COMFY_PROC
     if comfy_running():
         log("Already running.")
@@ -1933,10 +1931,6 @@ def _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned,
             stage["at"] = "up"
             ok = ensure_tunnel(token, log, set_url, auth_user)
             set_status("running" if ok else "no_tunnel")
-            if keep_alive:
-                with open(LOG_PATH, errors="replace") as reader:
-                    reader.seek(0, os.SEEK_END)
-                    keep_alive_loop(reader, log, set_status, set_url)
         else:
             log("  (process alive but :8188 isn't answering yet — still booting)")
             set_status("waiting")
@@ -2059,47 +2053,6 @@ def _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned,
         ok = ensure_tunnel(token, log, set_url, auth_user)
         timing_summary(log, note="launch")
         set_status("running" if ok else "no_tunnel")
-        if keep_alive:
-            keep_alive_loop(reader, log, set_status, set_url)
-
-# ---- keep-alive -------------------------------------------------------------
-# A runtime whose main thread is idle can be reclaimed by Colab even while
-# ComfyUI is serving. This keeps the thread doing real work for the live server:
-# streaming its log and watching it. It ends when ComfyUI exits or on an
-# interrupt; widget clicks can't be handled meanwhile.
-KEEPALIVE_POLL_S = 3
-KEEPALIVE_MAX_LINES = 40     # per poll; progress bars can write thousands
-
-def keep_alive_loop(reader, log, set_status, set_url):
-    log("▸ keep-alive ON — this panel's buttons can't respond until it ends. To end it: "
-        "Runtime → Interrupt execution (ComfyUI keeps running). Uses compute units while idle.")
-    partial, warned = "", False
-    try:
-        while True:
-            alive = comfy_running() if COMFY_PROC is not None else _port_open()
-            lines = (partial + reader.read()).split("\n")
-            partial = lines.pop()
-            if not alive and partial:
-                lines.append(partial)
-            if len(lines) > KEEPALIVE_MAX_LINES:
-                log(f"   … {len(lines) - KEEPALIVE_MAX_LINES} lines skipped (see § Server log)")
-                lines = lines[-KEEPALIVE_MAX_LINES:]
-            for line in lines:
-                log(line.rstrip())
-            getattr(log, "flush", lambda: None)()
-            if not alive:
-                log("✗ ComfyUI exited — keep-alive ended. See § Server log.")
-                set_url(None)
-                set_status("exited")
-                return
-            if not warned and tunnel_state() == "down":
-                warned = True
-                log("⚠ the tunnel is down — interrupt execution, then press Reconnect tunnel.")
-                set_status("no_tunnel")
-            time.sleep(KEEPALIVE_POLL_S)
-    except KeyboardInterrupt:
-        log("■ keep-alive ended — ComfyUI and the tunnel are still running.")
-        set_status("no_tunnel" if tunnel_state() in ("none", "down") else "running")
 
 # ---- status -----------------------------------------------------------------
 def tunnel_state():
@@ -2413,7 +2366,7 @@ class LogBox:
     line stays pinned to the bottom via a column-reverse flex container. Call it
     like a function: log('some line'). Secrets are masked on the way in."""
     def __init__(self, max_lines=500):
-        self.w = widgets.HTML(layout=widgets.Layout(width="100%"))
+        self.w = widgets.HTML(layout=widgets.Layout(width="auto"))   # 100% + margin overflows
         self.buf, self.max, self._last = [], max_lines, 0.0
         self._render()
     def _cls(self, s):
@@ -2732,10 +2685,6 @@ sec_models = widgets.VBox([
     widgets.HBox([model_url, model_add]), models_btn, models_log.w])
 
 # ---------- 05 Launch & tunnel ----------
-pinggy_token = widgets.Password(
-    value="", placeholder="empty = use the PINGGY_TOKEN secret",
-    description="Pinggy token (this session only):",
-    style={"description_width": "initial"}, layout={"width": "480px"})
 token_note = widgets.HTML("")
 
 def _show_token_note():
@@ -2754,6 +2703,7 @@ def _show_token_note():
         notes.append(f"Tunnel password: {password[2]}.")
     token_note.value = "".join(
         f"<div style='color:#fbbf24;font-size:12px'>⚠ {_html.escape(redact(n))}</div>" for n in notes)
+    token_note.layout.display = "" if notes else "none"     # no gap when there's nothing to say
 _show_token_note()
 launch_btn  = widgets.Button(description="Launch ComfyUI", button_style="success", icon="play")
 restart_btn = widgets.Button(description="Restart", icon="refresh", disabled=True)
@@ -2766,22 +2716,13 @@ check_btn     = widgets.Button(description="Check status", icon="search")
 reconnect_btn = widgets.Button(description="Reconnect tunnel", icon="plug", disabled=True)
 detail_html   = widgets.HTML()
 
-keep_on = widgets.Checkbox(value=cfg["settings"].get("keep_alive", False),
-                           description="Keep Colab active while ComfyUI runs", indent=False,
-                           layout={"width": "360px"})
-keep_note = widgets.HTML(
-    "<small>Applies at the next Launch / Restart. While it is active <b>the buttons in this "
-    "panel cannot respond</b>; to stop it use <b>Runtime → Interrupt execution</b> (ComfyUI "
-    "and the tunnel keep running). The runtime uses compute units even while idle.</small>")
-
 pw_on = widgets.Checkbox(value=cfg["settings"].get("require_password", False),
                          description="Require a password", indent=False,
-                         layout={"width": "200px"})
+                         layout={"width": "230px"})
 pw_user = widgets.Text(value=cfg["settings"].get("tunnel_user", "comfy"), description="Username:",
-                       style={"description_width": "initial"}, layout={"width": "240px"})
-pw_help = widgets.HTML(
-    "<span class='cc-help' onclick=\"this.classList.toggle('open')\">&#9432;"
-    "<span class='cc-pop'>"
+                       style={"description_width": "initial"},
+                       layout={"flex": "1 1 220px", "width": "auto", "min_width": "0"})
+PW_HELP = (
     "Puts basic auth on the pinggy tunnel. The password is read from a Colab Secret when "
     "this panel cell runs (or at the first connect); it is never saved or shown here. "
     "After changing the secret, re-run the panel cell.<br><br>"
@@ -2790,14 +2731,7 @@ pw_help = widgets.HTML(
     "3. Turn on <b>Notebook access</b> for it.<br>"
     "4. Tick the box, then <b>Launch</b> or <b>Reconnect tunnel</b>.<br><br>"
     "The launcher checks that the URL answers 401 without the password. If it can't, "
-    "no tunnel is left open."
-    "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
-
-pinggy_token.observe(lambda c: refresh_status(), names="value")     # never saved
-
-def _keep_change(c):
-    cfg["settings"]["keep_alive"] = c["new"]; ui_save(); refresh_status()
-keep_on.observe(_keep_change, names="value")
+    "no tunnel is left open.")
 
 def _password_setting(key, value):
     cfg["settings"][key] = value
@@ -2809,6 +2743,33 @@ def _password_setting(key, value):
 pw_note = widgets.HTML("")        # "applies after reconnecting"
 pw_on.observe(lambda c: _password_setting("require_password", c["new"]), names="value")
 pw_user.observe(lambda c: _password_setting("tunnel_user", c["new"].strip()), names="value")
+
+def help_row(controls, text, label):
+    """A row of controls with its ⓘ at the far right, and the explanation in a
+    full-width block underneath that pushes the rest down. Toggled in the browser
+    (no kernel round-trip), like the card headers.
+
+    In flow, not a popover: every ipywidgets box has `overflow: auto`, so anything
+    positioned outside a row is clipped into a scrollbar. A title= tooltip does not
+    surface in Colab's output frame."""
+    icon = widgets.HTML(
+        f"<span class='cc-i' role='button' tabindex='0' aria-expanded='false' "
+        f"aria-label='Help: {label}' "
+        "onclick=\"this.setAttribute('aria-expanded', "
+        "this.closest('.cc-helpbox').classList.toggle('cc-open'))\" "
+        "onkeydown=\"if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}\">"
+        "&#9432;</span>")
+    icon.add_class("cc-helpicon")
+    fields = widgets.HBox(list(controls), layout={"flex": "1 1 0%", "min_width": "0",
+                                                  "flex_flow": "row wrap", "align_items": "center"})
+    fields.add_class("cc-helpfields")
+    row = widgets.HBox([fields, icon], layout={"align_items": "flex-start"})
+    row.add_class("cc-helprow")
+    body = widgets.HTML(f"<div class='cc-helpbody'>{text}</div>")
+    body.add_class("cc-helptext")
+    box = widgets.VBox([row, body])
+    box.add_class("cc-helpbox")
+    return box
 
 def _wanted_auth():
     """None = no password asked for. A string (even "") = the tunnel must have one."""
@@ -2866,22 +2827,13 @@ def refresh_status():
 
 fe_on  = widgets.Checkbox(value=cfg["settings"].get("frontend_override", False),
                           description="Override frontend version", indent=False,
-                          layout={"width": "260px"})
+                          layout={"width": "230px"})
 fe_ver = widgets.Text(value=cfg["settings"].get("frontend_version",
                                                 "Comfy-Org/ComfyUI_frontend@1.48.5"),
                       placeholder="Comfy-Org/ComfyUI_frontend@1.48.5",
-                      layout={"width": "330px"},
+                      layout={"flex": "1 1 220px", "width": "auto", "min_width": "0"},
                       disabled=not cfg["settings"].get("frontend_override", False))
-# ⓘ click-to-open popover, so the long explanation costs one line instead of a
-# paragraph. A native title= tooltip does NOT surface in Colab's output frame, so
-# this uses the same trick as the card headers: inline onclick toggling a CSS class
-# (browser-only, no kernel round-trip). Icon + popover live in ONE HTML widget —
-# ipywidgets wraps each widget in its own div, so cross-widget DOM lookups are
-# brittle. The popover is absolutely positioned to escape the 24px icon box; it
-# opens downward because .cc-card has overflow:hidden and would clip upward.
-fe_help = widgets.HTML(
-    "<span class='cc-help' onclick=\"this.classList.toggle('open')\">&#9432;"
-    "<span class='cc-pop'>"
+FE_HELP = (
     "<b>Off</b> — use the <code>comfyui-frontend-package</code> pinned by the checked-out "
     "ref's <code>requirements.txt</code>.<br>"
     "<b>On</b> — boot this frontend build instead (Restart to apply).<br><br>"
@@ -2894,15 +2846,12 @@ fe_help = widgets.HTML(
     "<code>control_after_generate</code>) out of subgraph promotion and the Parameters "
     "panel — PRs #12957/#13870/#13868, still true in 1.48.5.<br><br>"
     "<i>Unrelated:</i> a custom DOM widget with no backing input slot (Pixaroma Resolution) "
-    "can never be promoted onto a subgraph in ANY version — not a pin issue."
-    "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
+    "can never be promoted onto a subgraph in ANY version — not a pin issue.")
 
 ngx_on = widgets.Checkbox(value=cfg["settings"].get("ngx_unsigned_load", False),
                           description="Allow unsigned NGX", indent=False,
                           layout={"width": "260px"})
-ngx_help = widgets.HTML(
-    "<span class='cc-help' onclick=\"this.classList.toggle('open')\">&#9432;"
-    "<span class='cc-pop'>"
+NGX_HELP = (
     "Sets <code>__NV_SIGNED_LOAD_CHECK=none</code> for the ComfyUI process.<br><br>"
     "<b>Turn it on</b> if an RTX VSR / nvidia-vfx node fails with "
     "<code>NvVFX_Load failed … (code -14)</code>. The NGX core verifies a signature "
@@ -2915,8 +2864,7 @@ ngx_help = widgets.HTML(
     "just for nvvfx. Reasonable when the only NGX snippets present came from "
     "NVIDIA's own wheel; not something to leave on by habit.<br><br>"
     "Verified on L4 / driver 580.82.07 / nvidia-vfx 0.2.1.0 — <code>-14</code> "
-    "without it, loads with it. Restart to apply."
-    "</span></span>", layout={"width": "24px", "flex": "0 0 auto"})
+    "without it, loads with it. Restart to apply.")
 def _ngx_change(c): cfg["settings"]["ngx_unsigned_load"] = c["new"]; ui_save(); refresh_status()
 ngx_on.observe(_ngx_change, names="value")
 
@@ -2951,12 +2899,12 @@ def _launch_job(fn):
         _unlock_panel()
 
 def _connect_token():
-    return pinggy_token_for_tunnel(pinggy_token.value, cfg["tunnel"].get("pinggy_token"), launch_log)
+    return pinggy_token_for_tunnel(cfg["tunnel"].get("pinggy_token"), launch_log)
 
 def _start():
     pw_note.value = ""
     launch_comfy(_connect_token(), launch_log, set_status, set_url,
-                 _wanted_frontend(), ngx_on.value, keep_on.value, _wanted_auth())
+                 _wanted_frontend(), ngx_on.value, _wanted_auth())
 
 def _do_launch(_):
     _launch_job(lambda: (launch_log.clear(), _start()))
@@ -2992,15 +2940,11 @@ check_btn.on_click(_check)
 
 refresh_status()     # also right after re-running this cell
 sec_launch = widgets.VBox([
-    pinggy_token,
-    widgets.HTML("<small>Leave it empty to use the <code>PINGGY_TOKEN</code> Colab Secret: "
-                 "🔑 Secrets in the left sidebar → add it → turn on Notebook access → re-run "
-                 "this cell. Secrets are read when this cell runs.</small>"),
     token_note,
-    widgets.HBox([pw_on, pw_help, pw_user]), pw_note,
-    widgets.HBox([fe_on, fe_help, fe_ver]),
-    widgets.HBox([ngx_on, ngx_help]),
-    keep_on, keep_note,
+    help_row([pw_on, pw_user], PW_HELP, "Require a password"),
+    pw_note,
+    help_row([fe_on, fe_ver], FE_HELP, "Override frontend version"),
+    help_row([ngx_on], NGX_HELP, "Allow unsigned NGX"),
     widgets.HBox([launch_btn, restart_btn, stop_btn]),
     widgets.HBox([check_btn, reconnect_btn]),
     detail_html, url_html, launch_log.w])
@@ -3042,9 +2986,9 @@ def _arm():
     _reset_armed["on"] = True
     cfg_reset.description = "Confirm reset"
     cfg_cancel.layout.display = ""
-    warning = ("Every setting, pack and model entry goes back to the default. The token field "
-               "and any pinggy token saved in the config are cleared; Colab Secrets are not "
-               "touched. A backup (without the token) is made first.")
+    warning = ("Every setting, pack and model entry goes back to the default. Any pinggy token "
+               "saved in the config is cleared; Colab Secrets are not touched. A backup (without "
+               "the token) is made first.")
     if cfg["tunnel"].get("pinggy_token"):
         warning += (f" <b>Your saved token is not in Colab Secrets yet: add {PINGGY_SECRET} "
                     "first if you want to keep it.</b>")
@@ -3079,12 +3023,10 @@ def _reset(_):
         fe_on.value      = fresh["settings"]["frontend_override"]
         fe_ver.value     = fresh["settings"]["frontend_version"]
         ngx_on.value     = fresh["settings"]["ngx_unsigned_load"]
-        keep_on.value    = fresh["settings"]["keep_alive"]
         pw_on.value      = fresh["settings"]["require_password"]
         pw_user.value    = fresh["settings"]["tunnel_user"]
         tail_n.value     = fresh["settings"]["tail_lines"]
         pip_text.value   = fresh["extra_pip"]
-        pinggy_token.value = ""
     finally:
         _guard["reset"] = False
     cfg = default_config()
@@ -3166,17 +3108,24 @@ CSS = """
 .cc-panel .cc-row label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cc-panel input[type=checkbox], .cc-panel input[type=radio] { accent-color: #2dd4bf; }
 
-/* ⓘ click-to-open hint, so rows stay one line tall */
-.cc-panel .cc-help { position: relative; color: #2dd4bf; cursor: pointer;
-  font-size: 15px; margin: 0 8px 0 -6px; user-select: none; }
-.cc-panel .cc-help:hover { color: #34e5d2; }
-.cc-panel .cc-help .cc-pop { display: none; }
-.cc-panel .cc-help.open .cc-pop { display: block; position: absolute; z-index: 50;
-  top: 22px; left: -8px; width: 470px; padding: 10px 12px;
-  background: #0a0d12; border: 1px solid #2dd4bf; border-radius: 8px;
-  color: #cbd5e1; font-size: 12px; line-height: 1.5; font-weight: 400;
-  cursor: auto; box-shadow: 0 8px 24px rgba(0,0,0,.55); }
-.cc-panel .cc-help .cc-pop code { color: #2dd4bf; font-size: 11.5px; }
+/* ⓘ help: icon pinned right, text in flow under its row (see help_row). Default
+   widget margins are removed inside so no box overflows by a pixel or two. */
+.cc-panel .cc-helpbox .jupyter-widgets { margin: 0; }
+.cc-panel .cc-helpfields > .jupyter-widgets { margin: 2px 8px 2px 0; }
+.cc-panel .cc-helprow > .cc-helpicon { flex: 0 0 28px; width: 28px; margin: 2px 0 2px auto; }
+.cc-panel .cc-helpicon > .widget-html-content { text-align: right; }
+.cc-panel .cc-i { display: inline-block; width: 24px; height: 28px; line-height: 28px;
+  text-align: center; color: #2dd4bf; font-size: 16px; cursor: pointer;
+  user-select: none; border-radius: 6px; }
+.cc-panel .cc-i:hover { color: #34e5d2; }
+.cc-panel .cc-i:focus-visible { outline: 2px solid #2dd4bf; outline-offset: -2px; }
+.cc-panel .cc-helpbox > .cc-helptext { display: none; }
+.cc-panel .cc-helpbox.cc-open > .cc-helptext { display: flex; }
+.cc-panel .cc-helptext > .widget-html-content { min-width: 0; }
+.cc-panel .cc-helpbody { box-sizing: border-box; margin: 4px 0 8px; padding: 10px 12px;
+  background: #0a0d12; border: 1px solid #2dd4bf; border-radius: 8px; color: #cbd5e1;
+  font-size: 12px; line-height: 1.5; white-space: normal; overflow-wrap: anywhere; }
+.cc-panel .cc-helpbody code { color: #2dd4bf; font-size: 11.5px; }
 
 /* primary buttons */
 .cc-panel .cc-btn { background: #2dd4bf !important; color: #062420 !important;
@@ -3229,3 +3178,25 @@ display(widgets.HTML(CSS),
         widgets.HTML("<h2 style='margin:6px 0;font-family:ui-monospace,Menlo,monospace;"
                      "font-weight:650;color:#e7ecf3'>🎛️ ComfyUI · Colab Control</h2>"),
         notice_html, status_html, panel)
+
+# ============================== CELL 4 — Keep alive ==========================
+#@title ⏳ Keep Colab active (run after Launch) { display-mode: "form" }
+# Run this after Launch has finished. The panel's buttons don't respond while it
+# runs: stop this cell first to use them (ComfyUI and the tunnel keep running).
+# It uses compute units until stopped.
+import time
+
+try:
+    comfy_running
+except NameError:
+    print("Run the cells above first, then press Launch.")
+else:
+    try:
+        if not comfy_running():
+            print("ComfyUI isn't running: press Launch first, then run this cell")
+        else:
+            while comfy_running():
+                time.sleep(30)
+            print("ComfyUI stopped")
+    except KeyboardInterrupt:
+        print("Stopped keeping Colab active. ComfyUI is still running.")

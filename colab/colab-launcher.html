@@ -140,15 +140,18 @@
 
   .hint { font-size: 12.5px; color: var(--ink-dim); margin: 2px 0 14px; }
   .hint code { font-family: var(--mono); color: var(--brand); font-size: 12px; }
-  /* ⓘ click-to-open hint, so rows stay one line tall */
-  .help { position: relative; color: var(--brand); cursor: pointer; font-size: 15px;
-    user-select: none; }
-  .help .pop { display: none; }
-  .help.open .pop { display: block; position: absolute; z-index: 50; top: 22px; left: -8px;
-    width: 470px; padding: 10px 12px; background: #0a0d12; border: 1px solid var(--brand);
-    border-radius: 8px; color: #cbd5e1; font-size: 12px; line-height: 1.5; font-weight: 400;
-    cursor: auto; box-shadow: 0 8px 24px rgba(0,0,0,.55); }
-  .help .pop code { font-family: var(--mono); color: var(--brand); font-size: 11.5px; }
+  /* ⓘ help: icon at the far right, text in flow under its row */
+  .helprow { display: flex; align-items: flex-start; margin: 12px 0; }
+  .helprow .fields { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .helprow .fields input.text { flex: 1 1 220px; width: auto; min-width: 0; }
+  .help { flex: 0 0 28px; margin-left: auto; text-align: center; color: var(--brand);
+    cursor: pointer; font-size: 16px; line-height: 28px; user-select: none; border-radius: 6px; }
+  .help:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+  .helptext { display: none; margin: -6px 0 12px; padding: 10px 12px; background: #0a0d12;
+    border: 1px solid var(--brand); border-radius: 8px; color: #cbd5e1; font-size: 12px;
+    line-height: 1.5; overflow-wrap: anywhere; }
+  .helpbox.open .helptext { display: block; }
+  .helptext code { font-family: var(--mono); color: var(--brand); font-size: 11.5px; }
 
   /* ---------- controls ---------- */
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 12px 0; }
@@ -419,29 +422,43 @@
     </summary>
     <div class="card-bd">
       <p class="hint">Starts ComfyUI in the background and opens a Pinggy tunnel. The status pill up top tracks the live server.</p>
-      <div class="row">
-        <div class="field">
-          <label class="field-label">Pinggy token (this session only)</label>
-          <input class="text" id="pinggy-token" type="password" placeholder="empty = use the PINGGY_TOKEN secret">
+      <div class="helpbox">
+        <div class="helprow">
+          <div class="fields">
+            <label class="toggle-tail" style="width:230px"><input type="checkbox" id="pw-on"> Require a password</label>
+            <span>Username:</span><input class="text" id="pw-user" type="text" value="comfy">
+            <small id="pw-note" style="color:var(--warn)"></small>
+          </div>
+          <span class="help" role="button" tabindex="0" aria-expanded="false" aria-label="Help: Require a password"
+                onclick="this.setAttribute('aria-expanded', this.closest('.helpbox').classList.toggle('open'))"
+                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}">&#9432;</span>
         </div>
+        <div class="helptext">Puts basic auth on the pinggy tunnel. The password is read from a Colab Secret when the panel cell runs (or at the first connect); it is never saved or shown here. After changing the secret, re-run the panel cell.<br><br>1. Open <b>&#128273; Secrets</b> in the left sidebar.<br>2. Add <code>COMFY_PASSWORD</code> (no <code>:</code> in it or in the username).<br>3. Turn on <b>Notebook access</b> for it.<br>4. Tick the box, then <b>Launch</b> or <b>Reconnect tunnel</b>.<br><br>The launcher checks that the URL answers 401 without the password. If it can't, no tunnel is left open.</div>
       </div>
-      <p class="hint">Leave it empty to use the <code>PINGGY_TOKEN</code> Colab Secret: &#128273; Secrets in the left sidebar &rarr; add it &rarr; turn on Notebook access &rarr; re-run the panel cell. Secrets are read when that cell runs.</p>
-      <div class="row">
-        <label class="toggle-tail"><input type="checkbox" id="pw-on"> Require a password</label>
-        <span class="help" onclick="this.classList.toggle('open')">&#9432;<span class="pop">Puts basic auth on the pinggy tunnel. The password is read from a Colab Secret when the panel cell runs (or at the first connect); it is never saved or shown here. After changing the secret, re-run the panel cell.<br><br>1. Open <b>&#128273; Secrets</b> in the left sidebar.<br>2. Add <code>COMFY_PASSWORD</code> (no <code>:</code> in it or in the username).<br>3. Turn on <b>Notebook access</b> for it.<br>4. Tick the box, then <b>Launch</b> or <b>Reconnect tunnel</b>.<br><br>The launcher checks that the URL answers 401 without the password. If it can't, no tunnel is left open.</span></span>
-        <label>Username: <input class="text" id="pw-user" type="text" value="comfy" style="width:150px"></label>
-        <small id="pw-note" style="color:var(--warn)"></small>
+      <div class="helpbox">
+        <div class="helprow">
+          <div class="fields">
+            <label class="toggle-tail" style="width:230px"><input type="checkbox" id="fe-on"> Override frontend version</label>
+            <input class="text" id="fe-ver" type="text"
+                   placeholder="Comfy-Org/ComfyUI_frontend@1.48.5" disabled>
+          </div>
+          <span class="help" role="button" tabindex="0" aria-expanded="false" aria-label="Help: Override frontend version"
+                onclick="this.setAttribute('aria-expanded', this.closest('.helpbox').classList.toggle('open'))"
+                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}">&#9432;</span>
+        </div>
+        <div class="helptext"><b>Off</b> &mdash; use the <code>comfyui-frontend-package</code> pinned by the checked-out ref's <code>requirements.txt</code>.<br><b>On</b> &mdash; boot this frontend build instead (Restart to apply).<br><br><b>Use this to go UP only.</b> ComfyUI reports <code>required_frontend_version</code> from the ref's own <code>requirements.txt</code>, so a LOWER frontend always trips &ldquo;Frontend version X is outdated&rdquo;. To run an older UI, pin the ref in <b>Environment</b> instead (<code>v0.28.3</code> &rArr; 1.45.21) and leave this off, so core and frontend move together.<br><br>1.47.10 filters <code>canvasOnly</code> widgets (seed's <code>control_after_generate</code>) out of subgraph promotion and the Parameters panel &mdash; PRs #12957/#13870/#13868, still true in 1.48.5.<br><br><i>Unrelated:</i> a custom DOM widget with no backing input slot (Pixaroma Resolution) can never be promoted onto a subgraph in ANY version &mdash; not a pin issue.</div>
       </div>
-      <div class="row">
-        <label class="toggle-tail"><input type="checkbox" id="fe-on"> Override frontend version</label>
-        <span class="help" onclick="this.classList.toggle('open')">&#9432;<span class="pop"><b>Off</b> &mdash; use the <code>comfyui-frontend-package</code> pinned by the checked-out ref's <code>requirements.txt</code>.<br><b>On</b> &mdash; boot this frontend build instead (Restart to apply).<br><br><b>Use this to go UP only.</b> ComfyUI reports <code>required_frontend_version</code> from the ref's own <code>requirements.txt</code>, so a LOWER frontend always trips &ldquo;Frontend version X is outdated&rdquo;. To run an older UI, pin the ref in <b>Environment</b> instead (<code>v0.28.3</code> &rArr; 1.45.21) and leave this off, so core and frontend move together.<br><br>1.47.10 filters <code>canvasOnly</code> widgets (seed's <code>control_after_generate</code>) out of subgraph promotion and the Parameters panel &mdash; PRs #12957/#13870/#13868, still true in 1.48.5.<br><br><i>Unrelated:</i> a custom DOM widget with no backing input slot (Pixaroma Resolution) can never be promoted onto a subgraph in ANY version &mdash; not a pin issue.</span></span>
-        <input class="text" id="fe-ver" type="text" style="width:330px"
-               placeholder="Comfy-Org/ComfyUI_frontend@1.48.5" disabled>
+      <div class="helpbox">
+        <div class="helprow">
+          <div class="fields">
+            <label class="toggle-tail"><input type="checkbox" id="ngx-on"> Allow unsigned NGX</label>
+          </div>
+          <span class="help" role="button" tabindex="0" aria-expanded="false" aria-label="Help: Allow unsigned NGX"
+                onclick="this.setAttribute('aria-expanded', this.closest('.helpbox').classList.toggle('open'))"
+                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}">&#9432;</span>
+        </div>
+        <div class="helptext">Sets <code>__NV_SIGNED_LOAD_CHECK=none</code> for the ComfyUI process. <b>Turn it on</b> if an RTX VSR / nvidia-vfx node fails with <code>NvVFX_Load failed &hellip; (code -14)</code>. It switches off that integrity check for the whole process. Restart to apply.</div>
       </div>
-      <div class="row">
-        <label class="toggle-tail"><input type="checkbox" id="keep-on"> Keep Colab active while ComfyUI runs</label>
-      </div>
-      <p class="hint">Applies at the next Launch / Restart. While it is active <b>the buttons in this panel cannot respond</b>; to stop it use <b>Runtime &rarr; Interrupt execution</b> (ComfyUI and the tunnel keep running). The runtime uses compute units even while idle.</p>
       <div class="row">
         <button class="btn" id="launch-run">Launch ComfyUI</button>
         <button class="btn ghost" id="launch-restart" disabled>Restart</button>
@@ -502,7 +519,7 @@
   </details>
 
   <footer class="note">
-    Simulated preview · maps to a 3-cell Colab notebook — <code>Drive mount</code> → <code>Backend</code> → <code>Control panel</code>.<br>
+    Simulated preview · maps to a 4-cell Colab notebook — <code>Drive mount</code> → <code>Backend</code> → <code>Control panel</code> → <code>Keep alive</code>.<br>
     Iterate on this mockup first, then translate the approved version into real ipywidgets cells.
   </footer>
 
@@ -553,7 +570,7 @@
                 comfy_ref_mode: 'master', comfy_ref: 'v0.28.3',
                 frontend_override: false,
                 frontend_version: 'Comfy-Org/ComfyUI_frontend@1.48.5',
-                keep_alive: false, require_password: false, tunnel_user: 'comfy' },
+                require_password: false, tunnel_user: 'comfy' },
     node_packs: [
       { name: 'ComfyUI_IPAdapter_plus', url: 'https://github.com/cubiq/ComfyUI_IPAdapter_plus.git', enabled: true },
       { name: 'comfyui_controlnet_aux', url: 'https://github.com/Fannovel16/comfyui_controlnet_aux.git', enabled: true },
@@ -846,7 +863,6 @@
   });
 
   /* ---------------- 05 Launch & Tunnel ---------------- */
-  $('keep-on').addEventListener('change', e => { cfg.settings.keep_alive = e.target.checked; save(); });
   const passwordChanged = () => {
     save();
     if (serverUp) $('pw-note').textContent = '⚠ Applies only after Reconnect tunnel.';
@@ -857,7 +873,6 @@
     const url = 'https://' + Math.random().toString(36).slice(2, 8) + '.a.pinggy.link';
     const notes = [];
     if (!cfg.settings.require_password) notes.push('no password: anyone with this link can use ComfyUI');
-    if (!$('pinggy-token').value.trim()) notes.push('no pinggy token: this link expires after about 60 minutes (Reconnect tunnel gives a new one)');
     $('tunnel-url').innerHTML = `open → <a href="#" onclick="return false">${url}</a>` +
       notes.map(n => `<br><small style="color:var(--warn)">${n}</small>`).join('');
     $('pw-note').textContent = '';
@@ -871,6 +886,7 @@
     logline($('launch-log'), '▸ opening pinggy tunnel…', 'head');
     showUrl();
   });
+  $('ngx-on').addEventListener('change', e => { cfg.settings.ngx_unsigned_load = e.target.checked; save(); });
   $('fe-on').addEventListener('change', e => {
     cfg.settings.frontend_override = e.target.checked;
     $('fe-ver').disabled = !e.target.checked;
@@ -906,8 +922,7 @@
     await stream(log, bootLog, { min: 120, max: 320 });
     setProg(prog, 70);
     logline(log, '▸ pinggy tunnel → localhost:8188', 'head');
-    const token = $('pinggy-token').value.trim();
-    logline(log, token ? '  using pinggy token' : '  no token — free random URL', 'dim');
+    logline(log, '  pinggy token: from the PINGGY_TOKEN secret', 'dim');
     await sleep(700);
     setProg(prog, 100);
     showUrl();
@@ -970,7 +985,7 @@
       resetArmed = true;
       $('cfg-reset').textContent = 'Confirm reset';
       $('cfg-cancel').style.display = '';
-      $('cfg-reset-note').textContent = 'Every setting, pack and model entry goes back to the default. The token field and any saved pinggy token are cleared; Colab Secrets are not touched. A backup (without the token) is made first.' +
+      $('cfg-reset-note').textContent = 'Every setting, pack and model entry goes back to the default. Any saved pinggy token is cleared; Colab Secrets are not touched. A backup (without the token) is made first.' +
         (cfg.settings.require_password ? ' This also turns the tunnel password OFF.' : '');
       return;
     }
@@ -990,13 +1005,12 @@
     $('env-ref').value = cfg.settings.comfy_ref || 'v0.28.3';
     $('env-ref').disabled = (cfg.settings.comfy_ref_mode || 'master') !== 'pin';
     $('fe-on').checked = !!cfg.settings.frontend_override;
+    $('ngx-on').checked = !!cfg.settings.ngx_unsigned_load;
     $('fe-ver').value = cfg.settings.frontend_version || 'Comfy-Org/ComfyUI_frontend@1.48.5';
     $('fe-ver').disabled = !cfg.settings.frontend_override;
     $('pip-text').value = cfg.extra_pip || '';
-    $('keep-on').checked = !!cfg.settings.keep_alive;
     $('pw-on').checked = !!cfg.settings.require_password;
     $('pw-user').value = cfg.settings.tunnel_user ?? 'comfy';
-    $('pinggy-token').value = '';
   }
 
   /* ---------------- init ---------------- */

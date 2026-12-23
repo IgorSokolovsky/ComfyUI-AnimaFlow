@@ -53,7 +53,7 @@ class Widget:
     `click()` does nothing on a disabled button, like a browser."""
 
     def __init__(self, *args, **kw):
-        self._observers, self._clicks = [], []
+        self._observers, self._clicks, self.classes = [], [], []
         self._value = kw.pop("value", "")
         layout = kw.pop("layout", None)
         self.layout = layout if isinstance(layout, Layout) else Layout(**(layout or {}))
@@ -87,7 +87,7 @@ class Widget:
                 fn(self)
 
     def add_class(self, name):
-        pass
+        self.classes.append(name)
 
 
 def fake_widgets():
@@ -226,7 +226,7 @@ class Env:
                             "IPython": ipython, "IPython.display": display,
                             "ipywidgets": fake_widgets()})
 
-        cell1, cell2, cell3 = cell_sources()
+        cell1, cell2, cell3 = cell_sources()[:3]
         cell1 = cell1.replace("'/content/drive/MyDrive/ComfyUI'", repr(str(self.drive_dir)))
         cell1 = cell1.replace("'/content/ComfyUI'", repr(str(self.comfy)))
         self.ns = ns = {"__name__": "launcher_cells"}
@@ -362,7 +362,7 @@ def cells_compile_and_outputs_are_in_sync():
     if os.environ.get("LAUNCHER_SRC"):
         return
     sources = cell_sources()
-    assert len(sources) == 3
+    assert len(sources) == 4
     for i, src in enumerate(sources):
         compile(src, f"cell{i + 1}", "exec")
         assert src.startswith("#@title"), i
@@ -374,6 +374,8 @@ def cells_compile_and_outputs_are_in_sync():
     code = nb["cells"]
     assert ["".join(c["source"]) for c in code] == sources, "notebook out of date: re-run the builder"
     assert all(c["outputs"] == [] and c["execution_count"] is None for c in code)
+    ids = [c["metadata"]["id"] for c in code]
+    assert ids[:3] == ["iCDA8yyYzS2P", "ZEMHeShR1qFz", "KLiH7DgV1qif"] and len(set(ids)) == 4, ids
     assert "widgets" not in nb["metadata"]
     md = (REPO / "colab" / "colab-launcher.md").read_text(encoding="utf-8")
     preamble, cells = build_colab_md.split_cells(SRC.read_text(encoding="utf-8").splitlines(True))
@@ -989,7 +991,6 @@ def reset_takes_two_clicks_backs_up_and_clears_the_token():
         token = "tok_SECRET_123456"
         e = Env(cells=3, config={"tunnel": {"pinggy_token": token, "remember_token": remember},
                                  "settings": {"require_password": True}, "extra_pip": "mine"})
-        e["pinggy_token"].value = "typed_token_123"
         e["cfg_reset"].click()
         assert e["cfg"]["extra_pip"] == "mine" and "password OFF" in e["reset_note"].value
         e["cfg_cancel"].click()
@@ -1000,7 +1001,7 @@ def reset_takes_two_clicks_backs_up_and_clears_the_token():
         assert saved["extra_pip"] != "mine" and saved["tunnel"] == {}, remember
         assert "Secrets were not touched" in e["reset_note"].value
         assert token not in (e.drive_dir / "launcher_config.json.bak").read_text()
-        assert e["pinggy_token"].value == "" and e["pw_on"].value is False
+        assert e["pw_on"].value is False
         backups = list(e.drive_dir.glob("launcher_config.json.before-reset-*"))
         assert backups and json.loads(backups[0].read_text())["extra_pip"] == "mine"
         assert token not in backups[0].read_text()
@@ -1021,7 +1022,7 @@ def status_shows_exit_dead_tunnel_and_can_reconnect():
     assert len(e.pinggy.tunnels) == 2 and e["COMFY_PROC"] is proc and proc.code is None
     assert "href='https://" in e["url_html"].value
     proc.code, e.port = 1, False
-    e["keep_on"].value = True               # any launch-panel interaction re-checks
+    e["fe_on"].value = True                 # any launch-panel interaction re-checks
     assert "EXITED" in e["status_html"].value and not e["launch_btn"].disabled
 
 
@@ -1058,46 +1059,95 @@ def a_rerun_panel_shows_an_orphaned_server():
 
 
 @test
-def keep_alive_is_off_by_default_streams_and_survives_interrupt():
-    e = Env(cells=3)
-    assert e["keep_on"].value is False and "Interrupt execution" in e["keep_note"].value
-    e.install_comfy()
-    e.fake_boot()
-    seen = []
+def keep_alive_is_gone_and_an_old_setting_is_dropped():
+    e = Env(cells=3, config={"settings": {"keep_alive": True}, "extra_pip": "mine"})
+    assert "keep_alive" not in e["cfg"]["settings"] and e["cfg"]["extra_pip"] == "mine"
+    assert not {"keep_on", "keep_note", "keep_alive_loop", "KEEPALIVE_POLL_S"} & set(e.ns)
+    e["pip_text"].value = "save"
+    assert "keep_alive" not in e.config_path.read_text()
 
-    def sleep(seconds):
-        seen.append((e["stop_btn"].disabled, e["launch_btn"].disabled, e["env_btn"].disabled))
-        with open(e["LOG_PATH"], "a") as f:
-            f.write("got prompt\n")
-        if len(seen) == 2:
-            raise KeyboardInterrupt
 
-    e["time"] = types.SimpleNamespace(sleep=sleep, time=__import__("time").time,
-                                      monotonic=__import__("time").monotonic,
-                                      strftime=__import__("time").strftime)
-    e["keep_on"].value = True
-    assert e["cfg"]["settings"]["keep_alive"] is True
-    e["launch_btn"].click()
-    e["launch_log"].flush()
-    assert seen == [(True, True, True)] * 2 and "got prompt" in e["launch_log"].w.value
-    assert e.proc.code is None and e["TUNNEL"] is not None and not e["TUNNEL"].stopped
-    assert "RUNNING" in e["status_html"].value and not e["stop_btn"].disabled
+# ---- cell 4: the owner's keep-alive loop ------------------------------------
+def run_cell4(ns, sleep=None):
+    """Execute cell 4 in `ns` with time.sleep replaced. Returns what it printed."""
+    time_module = __import__("time")
+    real, time_module.sleep = time_module.sleep, sleep or (lambda s: None)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            exec(compile(cell_sources()[3], "cell4", "exec"), ns)
+    finally:
+        time_module.sleep = real
+    return out.getvalue()
 
 
 @test
-def keep_alive_reports_an_exit():
+def cell_four_finishes_at_once_when_nothing_runs():
+    assert cell_sources()[3].startswith(
+        '#@title ⏳ Keep Colab active (run after Launch) { display-mode: "form" }')
+    slept = []
+    out = run_cell4(Env().ns, slept.append)
+    assert out == "ComfyUI isn't running: press Launch first, then run this cell\n" and not slept
+    assert "Run the cells above first" in run_cell4({}, slept.append) and not slept
+
+
+@test
+def cell_four_waits_until_comfyui_stops():
     e = Env()
-    e.install_comfy()
-    e.fake_boot(lines="x\n" * 200)
+    e["COMFY_PROC"] = proc = FakeProc()
+    slept = []
 
     def sleep(seconds):
-        e.proc.code, e.port = 3, False
+        slept.append(seconds)
+        if len(slept) == 3:
+            proc.code = 0
 
-    e["time"] = types.SimpleNamespace(sleep=sleep, time=__import__("time").time,
-                                      monotonic=__import__("time").monotonic,
-                                      strftime=__import__("time").strftime)
-    e.launch(keep_alive=True)
-    assert e.statuses[-1] == "exited" and "ComfyUI exited" in e.log.text
+    assert run_cell4(e.ns, sleep) == "ComfyUI stopped\n" and slept == [30, 30, 30]
+
+
+@test
+def interrupting_cell_four_leaves_comfyui_and_the_tunnel_alone():
+    e = Env()
+    running(e)
+    proc, tunnel = e["COMFY_PROC"], e["TUNNEL"]
+
+    def sleep(seconds):
+        raise KeyboardInterrupt
+
+    out = run_cell4(e.ns, sleep)
+    assert out == "Stopped keeping Colab active. ComfyUI is still running.\n", out
+    assert e["COMFY_PROC"] is proc and proc.code is None
+    assert e["TUNNEL"] is tunnel and not tunnel.stopped
+
+
+@test
+def comfyui_is_started_outside_the_interrupt_signal():
+    e = Env()
+    e.install_comfy()
+    e.fake_boot()
+    seen = {}
+    popen = e["subprocess"].Popen
+    e["subprocess"].Popen = lambda argv, **kw: seen.update(kw) or popen(argv, **kw)
+    e.launch()
+    assert seen["start_new_session"] is True
+
+
+# ---- ⓘ help -----------------------------------------------------------------
+@test
+def every_help_row_is_built_the_same_way():
+    e = Env(cells=3)
+    boxes = [w for w in e["sec_launch"].children if "cc-helpbox" in w.classes]
+    assert len(boxes) == 3
+    for box in boxes:
+        row, body = box.children
+        fields, icon = row.children
+        assert "cc-helprow" in row.classes and "cc-helptext" in body.classes
+        assert "cc-helpicon" in icon.classes and "cc-helpfields" in fields.classes
+        for part in ("closest('.cc-helpbox')", "role='button'", "tabindex='0'", "aria-label=",
+                     "onkeydown="):
+            assert part in icon.value, (part, icon.value)
+    css = e["CSS"]
+    assert "cc-pop" not in css and ".cc-helpbox.cc-open > .cc-helptext" in css
 
 
 @test
@@ -1280,7 +1330,7 @@ def the_password_check_sends_nothing_and_follows_no_redirect():
 
 
 # ---- the pinggy token lives in Colab Secrets --------------------------------
-SAVED, SECRET, TYPED = "savedTok_111111", "secretTok_222222", "typedTok_333333"
+SAVED, SECRET = "savedTok_111111", "secretTok_222222"
 
 
 def old_config(token=SAVED, remember=True):
@@ -1288,10 +1338,10 @@ def old_config(token=SAVED, remember=True):
             "extra_pip": "mine", "settings": {"tail_lines": 77}, "unknown_key": {"keep": [1]}}
 
 
-def widget_text(e, skip=("pinggy_token",)):
+def widget_text(e):
     out = []
     for name, value in e.ns.items():
-        if isinstance(value, Widget) and name not in skip:
+        if isinstance(value, Widget):
             out.append(str(value.value))
         elif type(value).__name__ == "LogBox":
             out.append(value.w.value)
@@ -1307,32 +1357,32 @@ def clicked_token(e):
 
 
 @test
-def token_priority_is_typed_secret_saved_none():
-    for typed, secrets, config, expected, source in [
-        (TYPED, {"PINGGY_TOKEN": SECRET}, old_config(), TYPED, "field in this panel"),
-        ("", {"PINGGY_TOKEN": SECRET + "\n"}, None, SECRET, "PINGGY_TOKEN secret"),
-        ("", {}, old_config(), SAVED, "old config"),
-        ("", {}, None, "", "none (free tunnel)"),
+def token_priority_is_secret_saved_none():
+    for secrets, config, expected, source in [
+        ({"PINGGY_TOKEN": SECRET + "\n"}, old_config(), SECRET, "PINGGY_TOKEN secret"),
+        ({}, old_config(), SAVED, "old config"),
+        ({}, None, "", "none (free tunnel)"),
     ]:
         e = Env(cells=3, secrets=secrets, config=config)
-        e["pinggy_token"].value = typed
         assert clicked_token(e) == expected, source
         assert source in e["launch_log"].w.value, e["launch_log"].w.value
-        for token in (SAVED, SECRET, TYPED):
+        for token in (SAVED, SECRET):
             assert token not in widget_text(e), (source, token)
         assert ("60 minutes" in e["url_html"].value) is (not expected)
 
 
 @test
-def the_token_field_starts_empty_and_is_never_saved():
-    for secrets, config in ({"PINGGY_TOKEN": SECRET}, None), ({}, old_config()):
-        e = Env(cells=3, secrets=secrets, config=config)
-        assert e["pinggy_token"].value == "" and "pinggy_remember" not in e.ns
-        e["pinggy_token"].value = TYPED
-        e["pip_text"].value = "save now"
-        clicked_token(e)
-        for path in e.drive_dir.glob("launcher_config*"):
-            assert TYPED not in path.read_text() and SECRET not in path.read_text(), path
+def there_is_no_token_field_and_the_note_hides_when_empty():
+    e = Env(cells=3, secrets={"PINGGY_TOKEN": SECRET})
+    assert "pinggy_token" not in e.ns and "pinggy_remember" not in e.ns
+    assert e["token_note"].layout.display == "none" and not e["token_note"].value
+    assert not [w for w in e["sec_launch"].children if "PINGGY_TOKEN" in str(w.value)]
+    e = Env(cells=3, config=old_config())
+    assert e["token_note"].layout.display == "" and e["token_note"].value
+    clicked_token(e)
+    e["pip_text"].value = "save now"
+    for path in e.drive_dir.glob("launcher_config*"):
+        assert SECRET not in path.read_text(), path
 
 
 @test
@@ -1445,12 +1495,10 @@ def copies_that_still_hold_a_token_are_named_not_touched():
 
 @test
 def every_token_source_is_redacted():
-    for secrets, config, typed, token in [
-        ({"PINGGY_TOKEN": SECRET}, None, "", SECRET), ({}, old_config(), "", SAVED),
-        ({}, None, TYPED, TYPED),
+    for secrets, config, token in [
+        ({"PINGGY_TOKEN": SECRET}, None, SECRET), ({}, old_config(), SAVED),
     ]:
         e = Env(cells=3, secrets=secrets, config=config)
-        e["pinggy_token"].value = typed
         e.pinggy.errors = [RuntimeError(f"token {token} is already active")]
         running(e, tunnel=False)
         e["reconnect_btn"].click()

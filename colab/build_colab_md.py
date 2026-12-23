@@ -15,14 +15,15 @@ It splits on the source's own markers and needs no metadata beyond them:
   * a section inside a cell: ``# ---- 03 Extra pip ----`` or the longer
     ``# ---------- 03 Extra pip ----------`` style cell 3 uses
 
-Each Colab cell becomes ONE fenced block, deliberately: cells 2 and 3 are meant
-to be pasted whole and switched to Form view, and cell 3 depends on names cell 2
-defines. The per-cell section list is what makes a 600-line block navigable
+Each Colab cell becomes ONE fenced block, deliberately: a cell is meant to be
+pasted whole and switched to Form view, and later cells depend on names earlier
+ones define. The per-cell section list is what makes a 600-line block navigable
 without inviting anyone to paste it in pieces.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -111,7 +112,7 @@ def render(
         out.append(f"## 👉 Just want to run it? Open [`{notebook}`]({quoted})")
         out.append("")
         out.append(
-            f"[`{notebook}`]({quoted}) is the **ready-to-use notebook** — the same three cells, "
+            f"[`{notebook}`]({quoted}) is the **ready-to-use notebook** — the same {len(cells)} cells, "
             "already assembled. Download it and use *File → Upload notebook* in Colab (or open it "
             "from Drive), then run the cells top to bottom. It ships with **no saved outputs and no "
             "credentials**: the pinggy token comes from a Colab Secret named `PINGGY_TOKEN`."
@@ -193,7 +194,10 @@ def write_notebook(path: Path, cells: list[dict]) -> str:
         out.append({
             "cell_type": "code",
             "execution_count": None,
-            "metadata": prev.get("metadata", {}),   # keeps Colab's per-cell id
+            # keeps Colab's per-cell id; a new cell gets one derived from its
+            # title, so re-running this never churns it
+            "metadata": prev.get("metadata") or {
+                "id": hashlib.sha256(cell["title"].encode()).hexdigest()[:12]},
             "outputs": [],
             "source": body.splitlines(keepends=True),
         })
