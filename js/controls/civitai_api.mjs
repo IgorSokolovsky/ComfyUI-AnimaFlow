@@ -789,8 +789,12 @@ export async function downloadProgress(jobId) {
   }
   try {
     const r = await fetch(`${DOWNLOAD_PROGRESS_URL}?job_id=${encodeURIComponent(jobId)}`, { cache: "no-store" });
+    if (r.ok === false) {
+      // A proxy/tunnel error page: says nothing about the job itself.
+      return { reason: "offline", message: `The progress route answered HTTP ${r.status}.`, status: null, bytes: 0, total: null };
+    }
     const j = await r.json();
-    if (j && typeof j.reason === "string") {
+    if (j && typeof j.reason === "string" && (j.reason !== "ok" || typeof j.status === "string")) {
       return j;
     }
     return { reason: "offline", message: "The progress route sent an unreadable reply.", status: null, bytes: 0, total: null };

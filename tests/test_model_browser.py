@@ -7566,6 +7566,7 @@ def test_download_manager_jobs_order_meta_and_finished_cap():
     assert set(jobs[0]) == {
         "job_id", "status", "bytes", "total", "message", "meta", "created_at", "started_at", "finished_at",
         "speed_bps", "eta_s", "avg_bps", "read_s", "write_s", "finalize_s",
+        "download_s", "verify_s", "save_s", "connections", "phase", "saved_bytes", "save_total",
     }
     assert jobs[0]["status"] == "ok" and jobs[0]["bytes"] == 7 and jobs[0]["finished_at"] is not None
 

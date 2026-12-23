@@ -149,6 +149,8 @@ import {
   downloadProgressLabel,
   formatSpeed,
   formatTimeLeft,
+  formatDuration,
+  jobPercent,
   subscribeDownloadState,
   getDownloadStateForKey,
   getActiveDownloadStates,
@@ -589,21 +591,26 @@ function _num(v) {
   return Number.isFinite(v) ? v : 0;
 }
 
-/** `"Waiting on network 95% · writing to disk 5%"` from a finished job's
- * timing, or `""` when the server didn't send it. The final rename counts as
- * disk. */
-function downloadSplitText(job) {
-  const read = job.read_s;
-  const write = job.write_s;
-  if (!Number.isFinite(read) || !Number.isFinite(write) || read < 0 || write < 0) {
-    return "";
+/** `"Downloaded in 2m 10s (4 connections) · verified in 8s · saved in 40s"`
+ * from a finished job's per-phase wall times; absent phases are left out, and
+ * `""` when the server sent none. */
+function downloadPhaseText(job) {
+  const parts = [];
+  const downloaded = formatDuration(job.download_s);
+  if (downloaded) {
+    const count = job.connections > 1 ? ` (${job.connections} connections)` : "";
+    parts.push(`downloaded in ${downloaded}${count}`);
   }
-  const disk = write + (Number.isFinite(job.finalize_s) && job.finalize_s > 0 ? job.finalize_s : 0);
-  if (read + disk <= 0) {
-    return "";
+  const verified = formatDuration(job.verify_s);
+  if (verified) {
+    parts.push(`verified in ${verified}`);
   }
-  const network = Math.round((read / (read + disk)) * 100);
-  return `Waiting on network ${network}% · writing to disk ${100 - network}%`;
+  const saved = formatDuration(job.save_s);
+  if (saved) {
+    parts.push(`saved in ${saved}`);
+  }
+  const text = parts.join(" · ");
+  return text ? text[0].toUpperCase() + text.slice(1) : "";
 }
 
 /**
@@ -624,9 +631,18 @@ export function downloadJobRow(job) {
   const bytes = Number.isFinite(j.bytes) && j.bytes >= 0 ? j.bytes : 0;
   const total = Number.isFinite(j.total) && j.total > 0 ? j.total : null;
   const active = status === "downloading" || status === "queued";
-  const pct = status === "downloading" && total ? downloadPercent(bytes, total) : null;
+  // After the transfer the job is still "downloading"; `phase` says what it is
+  // actually doing.
+  const phase = status === "downloading" ? j.phase : null;
+  let pct = status === "downloading" && total ? downloadPercent(bytes, total) : null;
   let progressText = "";
-  if (status === "downloading") {
+  if (phase === "saving") {
+    pct = jobPercent(j);
+    progressText = j.save_total > 0 ? `${formatFileSize(j.saved_bytes || 0)} / ${formatFileSize(j.save_total)}` : "";
+  } else if (phase === "verifying") {
+    pct = null;
+    progressText = formatFileSize(total || bytes);
+  } else if (status === "downloading") {
     progressText = total ? `${formatFileSize(bytes)} / ${formatFileSize(total)}` : formatFileSize(bytes);
   } else if (status === "ok" && total) {
     progressText = formatFileSize(total);
@@ -639,7 +655,7 @@ export function downloadJobRow(job) {
     rateText = [formatSpeed(j.speed_bps), formatTimeLeft(j.eta_s)].filter(Boolean).join(" · ");
   } else if (status === "ok" && j.avg_bps > 0 && formatSpeed(j.avg_bps)) {
     rateText = `avg ${formatSpeed(j.avg_bps)}`;
-    rateTitle = downloadSplitText(j);
+    rateTitle = downloadPhaseText(j);
   }
   const serverMessage = typeof j.message === "string" ? j.message : "";
   const message = active ? "" : serverMessage || downloadTerminalMessage(status, j);
@@ -649,7 +665,9 @@ export function downloadJobRow(job) {
     kind,
     kindLabel: INSTALLED_KIND_LABELS[kind] || kind,
     status,
-    statusLabel: known ? DOWNLOAD_STATUS_LABELS[status] : (rawStatus ? `Unknown (${rawStatus})` : "Unknown"),
+    statusLabel: phase === "saving" ? "Saving"
+      : phase === "verifying" ? "Verifying…"
+        : known ? DOWNLOAD_STATUS_LABELS[status] : (rawStatus ? `Unknown (${rawStatus})` : "Unknown"),
     active,
     cancellable: active,
     // A FAILED or CANCELLED row can be re-queued (`POST /download/retry`) --
@@ -2106,7 +2124,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
       label.textContent = `${job.status === "queued" ? "Queued" : "Downloading"} ${job.filename || "…"}`;
       label.title = job.filename || "";
       row.appendChild(label);
-      const pct = downloadPercent(job.bytes, job.total);
+      const pct = jobPercent(job);
       const bar = el(targetDoc, "div", "wtn-cm-bar");
       const fill = el(targetDoc, "i");
       fill.style.width = `${pct == null ? 0 : pct}%`;
@@ -2189,7 +2207,7 @@ export function openCivitaiModal({ doc, onClose, pollIntervalMs = 800, thumbRetr
 
     let cardFill = null;
     if (state === "downloading") {
-      const pct = downloadPercent(job.bytes, job.total);
+      const pct = jobPercent(job);
       const bar = el(targetDoc, "div", "wtn-cm-bar");
       const fill = el(targetDoc, "i");
       fill.style.width = `${pct == null ? 0 : pct}%`;

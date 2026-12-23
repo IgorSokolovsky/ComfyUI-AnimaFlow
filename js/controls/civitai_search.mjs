@@ -612,7 +612,7 @@ export function patchProgress(map, job) {
   if (!list || !list.length) {
     return false;
   }
-  const pct = downloadPercent(job.bytes, job.total);
+  const pct = jobPercent(job);
   for (const h of list) {
     if (h.label) {
       h.label.textContent = downloadProgressLabel(job);
@@ -669,41 +669,74 @@ export function formatSpeed(bps, { compact = false } = {}) {
   return `${value.toFixed(1)} ${units[i]}/s`;
 }
 
-/** Seconds remaining as `"2m 10s left"` / `"1h 5m left"` / `"<1m left"`;
- * `compact` drops the seconds. `""` for anything that isn't a real,
- * non-negative number. */
-export function formatTimeLeft(seconds, { compact = false } = {}) {
+/** A duration as `"8s"` / `"2m 10s"` / `"1h 5m"` (`"<1s"` below a second);
+ * `compact` drops the seconds once there are minutes. `""` for anything that
+ * isn't a real, non-negative number. */
+export function formatDuration(seconds, { compact = false } = {}) {
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
     return "";
   }
   const total = Math.round(seconds);
+  if (total < 1) {
+    return "<1s";
+  }
   if (total < 60) {
-    return "<1m left";
+    return `${total}s`;
   }
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const sec = total % 60;
   if (h) {
-    return m ? `${h}h ${m}m left` : `${h}h left`;
+    return m ? `${h}h ${m}m` : `${h}h`;
   }
-  return compact || !sec ? `${m}m left` : `${m}m ${sec}s left`;
+  return compact || !sec ? `${m}m` : `${m}m ${sec}s`;
+}
+
+/** Seconds remaining as `"2m 10s left"` / `"1h 5m left"` / `"<1m left"`;
+ * `compact` drops the seconds. `""` for anything that isn't a real,
+ * non-negative number. */
+export function formatTimeLeft(seconds, { compact = false } = {}) {
+  const text = formatDuration(seconds, { compact });
+  if (!text) {
+    return "";
+  }
+  return Math.round(seconds) < 60 ? "<1m left" : `${text} left`;
+}
+
+/** The progress-bar percentage for `job`'s current phase: the copy while
+ * `saving`, full while `verifying` (every byte is in), else the download. */
+export function jobPercent(job) {
+  if (job && job.phase === "saving") {
+    return downloadPercent(job.saved_bytes, job.save_total);
+  }
+  if (job && job.phase === "verifying") {
+    return 100;
+  }
+  return downloadPercent(job && job.bytes, job && job.total);
 }
 
 /** What a card/banner/detail panel shows for `job`: `"queued"` while it
  * waits for a slot, else the whole-number percentage (`"…"` for an unknown
  * total), followed by speed and time left when the server knows them --
  * `"42% · 34 MB/s · 2m left"`. Compact on purpose: these sit in narrow
- * columns. Never throws on a garbage job. */
+ * columns. After the transfer the phases read `"Verifying…"` and
+ * `"Saving 40% · 90 MB/s"`. Never throws on a garbage job. */
 export function downloadProgressLabel(job) {
   if (job && job.status === "queued") {
     return "queued";
   }
-  const pct = downloadPercent(job && job.bytes, job && job.total);
-  const parts = [pct == null ? "…" : `${pct}%`];
+  if (job && job.phase === "verifying") {
+    return "Verifying…";
+  }
+  const saving = !!job && job.phase === "saving";
+  const pct = jobPercent(job);
+  const percent = pct == null ? "…" : `${pct}%`;
+  const parts = [saving ? `Saving ${percent}` : percent];
   const speed = formatSpeed(job && job.speed_bps, { compact: true });
   if (speed) {
     parts.push(speed);
-    const left = formatTimeLeft(job.eta_s, { compact: true });
+    // No time left while saving: the label is already longer, and a copy is short.
+    const left = saving ? "" : formatTimeLeft(job.eta_s, { compact: true });
     if (left) {
       parts.push(left);
     }
@@ -1348,7 +1381,14 @@ function _sleep(ms) {
   });
 }
 
+/** How long to wait after `failures` polls in a row that got no answer:
+ * doubling, capped at 8 intervals (6.4 s in real use). */
+export function pollBackoffMs(pollIntervalMs, failures) {
+  return pollIntervalMs * Math.min(8, 2 ** Math.max(0, failures));
+}
+
 async function _pollLoop(jobId, pollIntervalMs) {
+  let failures = 0;
   for (;;) {
     if (!_jobs.has(jobId)) {
       return; // dropped/cleared while we were awaiting -- stop silently
@@ -1363,9 +1403,22 @@ async function _pollLoop(jobId, pollIntervalMs) {
       _notify();
       return;
     }
+    // Only `reason: "ok"` carries a job status (a job's OWN status can also be
+    // "offline"). Anything else is this poll failing, not the download: keep
+    // the last known numbers, drop the now-stale speed/ETA, and ask again.
+    if (resp.reason !== "ok" || typeof resp.status !== "string") {
+      failures += 1;
+      const stale = { ...job, speed_bps: null, eta_s: null };
+      _jobs.set(jobId, stale);
+      _notify({ ...stale });
+      await _sleep(pollBackoffMs(pollIntervalMs, failures));
+      continue;
+    }
+    failures = 0;
     const next = {
       ...job, status: resp.status, bytes: resp.bytes, total: resp.total, message: resp.message,
       speed_bps: resp.speed_bps, eta_s: resp.eta_s,
+      phase: resp.phase, saved_bytes: resp.saved_bytes, save_total: resp.save_total,
     };
     _jobs.set(jobId, next);
     _notify({ ...next });
@@ -1805,7 +1858,7 @@ export function openCivitaiSearch({
       label.textContent = `${job.status === "queued" ? "Queued" : "Downloading"} ${job.filename || "…"}`;
       label.title = job.filename || "";
       row.appendChild(label);
-      const pct = downloadPercent(job.bytes, job.total);
+      const pct = jobPercent(job);
       const bar = el(doc, "div", "wtn-cs-bar");
       const fill = el(doc, "i");
       fill.style.width = `${pct == null ? 0 : pct}%`;
@@ -1903,7 +1956,7 @@ export function openCivitaiSearch({
 
     let cardFill = null;
     if (state === "downloading") {
-      const pct = downloadPercent(job.bytes, job.total);
+      const pct = jobPercent(job);
       const bar = el(doc, "div", "wtn-cs-bar");
       const fill = el(doc, "i");
       fill.style.width = `${pct == null ? 0 : pct}%`;

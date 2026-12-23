@@ -3865,9 +3865,14 @@ test("downloadJobRow: speed + time left while downloading; average + network/dis
   assert.equal(live.rateText, "34.2 MB/s · 2m 10s left");
   assert.equal(live.rateTitle, "");
   assert.equal(downloadJobRow({ ...base, status: "downloading", speed_bps: null, eta_s: null }).rateText, "");
-  const done = downloadJobRow({ ...base, status: "ok", avg_bps: 20 * MB, read_s: 19, write_s: 0.5, finalize_s: 0.5 });
+  const done = downloadJobRow({ ...base, status: "ok", avg_bps: 20 * MB, download_s: 130, connections: 4, verify_s: 8, save_s: 40 });
   assert.equal(done.rateText, "avg 20.0 MB/s");
-  assert.equal(done.rateTitle, "Waiting on network 95% · writing to disk 5%");
+  assert.equal(done.rateTitle, "Downloaded in 2m 10s (4 connections) · verified in 8s · saved in 40s");
+  assert.equal(downloadJobRow({ ...base, status: "ok", avg_bps: MB, download_s: 9, connections: 1 }).rateTitle, "Downloaded in 9s");
+  const saving = downloadJobRow({ ...base, status: "downloading", phase: "saving", saved_bytes: 40 * MB, save_total: 100 * MB, speed_bps: 90 * MB, eta_s: 1 });
+  assert.deepEqual([saving.statusLabel, saving.pct, saving.rateText], ["Saving", 40, "90.0 MB/s · <1m left"]);
+  const verifying = downloadJobRow({ ...base, status: "downloading", phase: "verifying" });
+  assert.deepEqual([verifying.statusLabel, verifying.pct, verifying.rateText], ["Verifying…", null, ""]);
   assert.equal(downloadJobRow({ ...base, status: "ok", avg_bps: 20 * MB }).rateTitle, "");
   for (const status of ["ok", "downloading", "queued", "error"]) {
     assert.equal(downloadJobRow({ ...base, status }).rateText, "", `older server, ${status}`);
@@ -3881,7 +3886,7 @@ await asyncTest("Downloads tab: the rows render the live rate and the finished a
   const MB = 1024 * 1024;
   const state = { jobs: [
     { job_id: "a", status: "downloading", bytes: 50 * MB, total: 100 * MB, meta: { name: "Live" }, speed_bps: 10 * MB, eta_s: 5 },
-    { job_id: "b", status: "ok", bytes: 100 * MB, total: 100 * MB, meta: { name: "Done" }, avg_bps: 25 * MB, read_s: 3, write_s: 1, finalize_s: 0 },
+    { job_id: "b", status: "ok", bytes: 100 * MB, total: 100 * MB, meta: { name: "Done" }, avg_bps: 25 * MB, download_s: 4, connections: 4 },
   ] };
   stubFetchForDownloads(state);
   try {
@@ -3892,7 +3897,7 @@ await asyncTest("Downloads tab: the rows render the live rate and the finished a
     await settle();
     const rates = findAll(handle.scrim, "wtn-cm-dl-rate");
     assert.deepEqual(rates.map((r) => r.textContent), ["· 10.0 MB/s · <1m left", "· avg 25.0 MB/s"]);
-    assert.equal(rates[1].title, "Waiting on network 75% · writing to disk 25%");
+    assert.equal(rates[1].title, "Downloaded in 4s (4 connections)");
     handle.close();
   } finally {
     restoreFetch();

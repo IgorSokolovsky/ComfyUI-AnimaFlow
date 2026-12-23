@@ -1566,8 +1566,9 @@ def download_start_impl(payload: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(result_name, str) and result_name:
         job_meta["name"] = result_name
 
-    # Optional expected SHA256 of the file -- verified on RESUMED transfers
-    # only (`download.py`'s gate 3); anything but 64 hex digits is ignored.
+    # Optional expected SHA256 of the file -- verified on RESUMED and
+    # multi-part transfers (`download.py`'s gate 3); anything but 64 hex
+    # digits is ignored.
     sha256 = payload.get("sha256")
     if not (isinstance(sha256, str) and len(sha256) == 64 and all(c in "0123456789abcdefABCDEF" for c in sha256)):
         sha256 = None

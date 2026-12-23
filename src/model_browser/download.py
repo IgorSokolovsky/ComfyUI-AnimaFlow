@@ -72,7 +72,10 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import errno
+import functools
 import http.client
+import inspect
 import ipaddress
 import json
 import logging
@@ -92,7 +95,9 @@ from . import civitai_parse
 from . import hashing
 from . import local
 from . import logs as logs_mod
+from . import segmented
 from . import sidecar
+from . import staging as staging_mod
 from .kinds import folder_for_kind
 
 # One logger for the whole feature (`logs.py`'s own docstring).
@@ -676,6 +681,8 @@ def _is_key_required_body(exc: urllib.error.HTTPError) -> bool:
 # ---------------------------------------------------------------------------
 
 _SECRET_TEXT_RE = re.compile(r"(?i)(?:token|api_key|apikey)=[^\s&'\")]*")
+# A signed CDN URL carries its credential in other parameters: drop the whole query.
+_URL_QUERY_RE = re.compile(r"""(?i)(https?://[^\s'"?]+)\?[^\s'")]*""")
 
 # HTTP statuses that mean "the server had a bad moment", not "this file is
 # wrong" -- a partial `.part` is KEPT across these (a retry will likely work).
@@ -683,7 +690,7 @@ _TRANSIENT_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 
 def _redact_text(text: Any) -> str:
-    return _SECRET_TEXT_RE.sub("[redacted]", str(text))
+    return _URL_QUERY_RE.sub(r"\1?[redacted]", _SECRET_TEXT_RE.sub("[redacted]", str(text)))
 
 
 def _describe_exc(exc: BaseException) -> str:
@@ -826,23 +833,56 @@ def _read_part_meta(part_path: str) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def _write_part_meta(part_path: str, meta: Dict[str, Any]) -> None:
-    """Best-effort: a sidecar that can't be written just means this `.part`
-    won't be resumable (the next start discards it) -- never a failure."""
+def _write_part_meta(part_path: str, meta: Dict[str, Any]) -> bool:
+    """Atomic and best-effort: a sidecar that can't be written just means this
+    `.part` won't be resumable -- never a failure. Returns whether it landed."""
+    tmp = part_path + ".json.tmp"
     try:
-        with open(part_path + ".json", "w", encoding="utf-8") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(meta, fh)
+        os.replace(tmp, part_path + ".json")
+        return True
     except (OSError, TypeError, ValueError):
-        pass
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        return False
+
+
+def _meta_source(meta: Optional[Dict[str, Any]]) -> Optional[str]:
+    """A multi-part sidecar names its source `seg_source`, NOT `source`: a
+    version of this pack that predates pieces then discards the sparse `.part`
+    instead of mistaking its size for progress."""
+    if not meta:
+        return None
+    return meta.get("seg_source") if "ranges" in meta else meta.get("source")
+
+
+def _meta_ranges(meta: Dict[str, Any], size: int) -> List[List[int]]:
+    """The completed `[start, end)` ranges a multi-part sidecar claims, clipped
+    to what the file can actually hold. `[]` for anything malformed."""
+    try:
+        return segmented.merge_ranges([(max(0, int(s)), min(int(e), size)) for s, e in meta["ranges"]])
+    except (KeyError, TypeError, ValueError):
+        return []
+
+
+def _kept_bytes(part_path: str) -> int:
+    """Bytes of `part_path` worth resuming from. For a multi-part file that is
+    the sum of its completed ranges -- the file's size says nothing."""
+    size = _file_size(part_path)
+    meta = _read_part_meta(part_path) if size > 0 else None
+    if meta is not None and "ranges" in meta:
+        return sum(end - start for start, end in _meta_ranges(meta, size))
+    return size
 
 
 def _cleanup_part(part_path: str) -> None:
     """Best-effort removal of an in-flight `.part` file AND its resume
     sidecar. Never raises: a permissions error deleting it is unfortunate,
     but must not become a SECOND failure on top of the download's own."""
-    for path in (part_path, part_path + ".json"):
+    for path in (part_path, part_path + ".json", part_path + ".json.tmp"):
         try:
-            if os.path.isfile(path):
+            if os.path.isfile(path) or os.path.islink(path):
                 os.remove(path)
         except OSError:
             pass
@@ -903,7 +943,10 @@ def _new_timing() -> Dict[str, Any]:
     """One `stream_download` call's accumulators, shared by both `_transfer`
     attempts when it restarts from zero. `bytes` counts what was read off the
     network by THIS call, never a resumed `.part`'s bytes already on disk."""
-    return {"entered": False, "read_s": 0.0, "write_s": 0.0, "finalize_s": 0.0, "loop_s": 0.0, "bytes": 0}
+    return {
+        "entered": False, "read_s": 0.0, "write_s": 0.0, "finalize_s": 0.0, "loop_s": 0.0, "bytes": 0,
+        "verify_s": None, "save_s": None, "connections": None, "parallel": False,
+    }
 
 
 @contextlib.contextmanager
@@ -928,19 +971,26 @@ def _timed_part_file(fh: Any, timing: Dict[str, Any], clock: Callable[[], float]
 
 
 def _timing_fields(timing: Dict[str, Any]) -> Dict[str, Any]:
-    """The additive result keys. Empty when no byte was ever asked for (an
-    HTTP error, a login page, ...), so those results are unchanged.
-    `avg_bps` is bytes over the whole read/write loop (close included)."""
-    if not timing["entered"]:
-        return {}
-    avg = int(round(timing["bytes"] / timing["loop_s"])) if timing["bytes"] and timing["loop_s"] > 0 else None
-    return {
-        "read_s": round(timing["read_s"], 3),
-        "write_s": round(timing["write_s"], 3),
-        "finalize_s": round(timing["finalize_s"], 3),
-        "transferred_bytes": timing["bytes"],
-        "avg_bps": avg,
-    }
+    """The additive result keys, each absent when its phase never happened.
+    `download_s`/`verify_s`/`save_s` are wall time; `avg_bps` is bytes read
+    over `download_s`. `read_s`/`write_s` are omitted once pieces ran in
+    parallel -- sums across threads would mislead."""
+    fields: Dict[str, Any] = {}
+    if timing["entered"]:
+        avg = int(round(timing["bytes"] / timing["loop_s"])) if timing["bytes"] and timing["loop_s"] > 0 else None
+        fields.update({
+            "download_s": round(timing["loop_s"], 3),
+            "finalize_s": round(timing["finalize_s"], 3),
+            "transferred_bytes": timing["bytes"],
+            "avg_bps": avg,
+            "connections": timing["connections"] or 1,
+        })
+        if not timing["parallel"]:
+            fields.update({"read_s": round(timing["read_s"], 3), "write_s": round(timing["write_s"], 3)})
+    for key in ("verify_s", "save_s"):
+        if timing[key] is not None:
+            fields[key] = round(timing[key], 3)
+    return fields
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1010,12 @@ def stream_download(
     should_cancel: Optional[Callable[[], bool]] = None,
     expected_sha256: Optional[str] = None,
     clock: Callable[[], float] = time.monotonic,
+    phase_cb: Optional[Callable[[str, int, Optional[int]], None]] = None,
+    max_connections: int = 1,
+    staging: Optional[staging_mod.StagingPolicy] = None,
+    piece_size: int = segmented.PIECE_SIZE,
+    parallel_min_size: int = segmented.MIN_PARALLEL_SIZE,
+    retry_wait: Callable[..., None] = segmented._default_retry_wait,
 ) -> Dict[str, Any]:
     """Console-logging wrapper (task: "wire the model browser into the
     pack's existing console-logging setting") over `_stream_download_core`
@@ -992,7 +1048,9 @@ def stream_download(
         url, dest_path,
         max_size_bytes=max_size_bytes, timeout=timeout, chunk_size=chunk_size,
         opener=opener, progress_cb=progress_cb, should_cancel=should_cancel,
-        expected_sha256=expected_sha256, clock=clock,
+        expected_sha256=expected_sha256, clock=clock, phase_cb=phase_cb,
+        max_connections=max_connections, staging=staging, piece_size=piece_size,
+        parallel_min_size=parallel_min_size, retry_wait=retry_wait,
     )
     duration_ms = (clock() - started) * 1000
     reason = result.get("reason") if isinstance(result, dict) else None
@@ -1000,7 +1058,7 @@ def stream_download(
     logs_mod.log_summary(
         _logger, logs_mod.format_download_summary,
         file_name=file_name, reason=reason, bytes_written=bytes_written, duration_ms=duration_ms,
-        **{key: result.get(key) for key in ("read_s", "write_s", "finalize_s", "avg_bps") if isinstance(result, dict)},
+        **{key: result.get(key) for key in ("read_s", "write_s", "finalize_s", "avg_bps", "download_s", "verify_s", "save_s", "connections") if isinstance(result, dict)},
     )
     if reason != "ok":
         logs_mod.log_debug(
@@ -1023,8 +1081,14 @@ def _stream_download_core(
     should_cancel: Optional[Callable[[], bool]] = None,
     expected_sha256: Optional[str] = None,
     clock: Callable[[], float] = time.monotonic,
+    phase_cb: Optional[Callable[[str, int, Optional[int]], None]] = None,
+    max_connections: int = 1,
+    staging: Optional[staging_mod.StagingPolicy] = None,
+    piece_size: int = segmented.PIECE_SIZE,
+    parallel_min_size: int = segmented.MIN_PARALLEL_SIZE,
+    retry_wait: Callable[..., None] = segmented._default_retry_wait,
 ) -> Dict[str, Any]:
-    """Stream `url` to `<dest_path>.part`, then atomically rename it to
+    """Download `url` into a partial file, then atomically put it at
     `dest_path` on success (§9) -- ALWAYS returns a dict, never raises for a
     network/write-level failure, matching `civitai_client`'s own "always
     answer, never raise" contract.
@@ -1032,57 +1096,66 @@ def _stream_download_core(
     `{"reason": ..., "message": str, "bytes_written": int}` where `reason`
     is one of:
       - `"ok"`             -- the atomic rename happened; `dest_path` is now
-        the complete file, and `.part` no longer exists.
-      - `"cancelled"`      -- `should_cancel()` returned `True` mid-stream
-        (an explicit discard); `.part` is cleaned up.
-      - `"too_large"`      -- more than `max_size_bytes` were read; cleaned up.
+        the complete file, and no partial file is left.
+      - `"cancelled"`      -- `should_cancel()` returned `True` while
+        downloading, verifying or saving (an explicit discard); every partial
+        file is cleaned up.
+      - `"too_large"`      -- over `max_size_bytes`; cleaned up.
       - `"key_required"`   -- 401/403 with Civitai's confirmed "you must be
         logged in" body, or a `200` whose `Content-Type` is `text/html`
         (2026-07-30 fix #2). Cleaned up.
       - `"offline"`        -- a network-level failure, with `offline_reason`
         (`timeout`/`dns_tls`/`unreadable`/`rate_limited`/`notfound`/
         `forbidden`/`unknown`) plus `"invalid_url"` for a non-HTTPS `url`.
-        RESUMABLE (`.part` kept) when it is a timeout/connection failure/
-        transient HTTP status (408/425/429/5xx) and bytes are on disk;
-        everything else (404, 403, ...) deletes `.part`.
-      - `"write_error"`    -- couldn't create the folder, write `.part`, or
-        rename. Cleaned up.
+        RESUMABLE (partial kept) when it is a timeout/connection failure/
+        transient HTTP status (408/425/429/5xx) and bytes are on disk.
+      - `"write_error"`    -- couldn't create the folder, write, or rename.
+        Cleaned up, EXCEPT a failed copy from staging, which keeps the
+        finished staged file so a retry only copies.
       - `"incomplete"`     -- the stream stopped before the expected total
-        arrived. RESUMABLE (`.part` kept).
-      - `"corrupt"`        -- the bytes aren't a valid safetensors header
-        (or, on a resumed transfer, the SHA256 doesn't match). Cleaned up.
+        arrived. RESUMABLE.
+      - `"corrupt"`        -- not a valid safetensors header, or (resumed or
+        multi-part) the SHA256 doesn't match. Cleaned up.
 
-    RESUME (docs/lora-loader-design.md §9c). A resumable failure keeps
-    `<dest>.part` plus a `<dest>.part.json` sidecar (`etag`, `last_modified`,
-    `total`, `source` -- the URL WITHOUT its token). The next call for the
-    same destination, if the sidecar's `source` matches, sends `Range:
-    bytes=N-` (+ `If-Range`) and:
-      - `206` whose `Content-Range` starts at N -> append; progress is
-        ABSOLUTE; the length gate uses the total from `Content-Range`;
-      - `200` -> the server ignored the range / the file changed: truncate and
-        write from zero on this same response;
-      - `416`, or a `206` that starts elsewhere/unparseable -> discard and
-        make ONE fresh request from zero;
-      - after a RESUMED transfer a failing integrity gate (overshoot,
-        safetensors header, SHA256 when `expected_sha256` is given) discards
-        the `.part` and automatically starts over from zero, once.
-    A missing/mismatched/unreadable sidecar means the stale `.part` is
-    deleted first -- bytes of a different file are never stitched.
+    PARALLEL (`max_connections > 1`). The first request is `Range: bytes=0-`.
+    A genuine `206` with a known total of at least `parallel_min_size` is
+    split into pieces fetched by several connections (`segmented.py`);
+    anything else (`200`, unknown total, small file) is streamed from that
+    same response. Every piece must be a `206` with the exact range, the same
+    total and the same strong ETag, else everything is discarded and fetched
+    once more as a single stream.
+
+    RESUME (docs/lora-loader-design.md §9c). A resumable failure keeps the
+    partial plus a `.json` sidecar (`etag`, `last_modified`, `total`, and the
+    URL WITHOUT its token). A single-stream partial is contiguous, so its size
+    is the progress. A multi-part one is sparse: its sidecar lists the
+    completed `ranges` and only the gaps are fetched. The next call sends
+    `Range` (+ `If-Range`) from the first missing byte; a `200` truncates and
+    restarts on the same response; a `416` or a wrong range discards and
+    makes ONE fresh request.
+
+    STAGING (`staging` set, destination on a network/FUSE mount). The partial
+    lives on local disk, passes every gate there, and is copied to
+    `<dest>.part` then renamed -- see `staging.py` for the decision, and for
+    the tradeoff: a staged partial is lost if the runtime dies. A resumable
+    `<dest>.part` from before is finished where it is.
+
+    Local space: the rest of the download, plus the whole file again when the
+    destination is a network/FUSE mount (its client caches the copy locally),
+    plus the headroom. If that doesn't fit, a fresh download goes beside the
+    destination; a staged partial is still continued while its remaining bytes
+    fit, and a finished staged file is always copied.
 
     `dest_path` itself is only ever created by the atomic rename of a
     complete, gate-passing file, so `destination_exists` never counts a
     partial download as installed.
 
-    TIMING. Once the read loop has been entered the result also carries
-    `read_s` (inside `response.read`), `write_s` (inside `write` and the
-    part file's close), `finalize_s` (the rename), `transferred_bytes` and
-    `avg_bps` -- see `_timing_fields`.
+    TIMING. See `_timing_fields`.
     """
     if not _is_https(url):
         return {"reason": "offline", "offline_reason": "invalid_url", "message": "Refusing a non-HTTPS download URL.", "bytes_written": 0}
 
     opener = opener or _default_download_opener
-    part_path = part_path_for(dest_path)
 
     dest_dir = os.path.dirname(dest_path)
     if dest_dir:
@@ -1095,26 +1168,112 @@ def _stream_download_core(
     kwargs = dict(
         max_size_bytes=max_size_bytes, timeout=timeout, chunk_size=chunk_size, opener=opener,
         progress_cb=progress_cb, should_cancel=should_cancel, expected_sha256=expected_sha256,
-        clock=clock, timing=timing,
+        clock=clock, timing=timing, phase_cb=phase_cb, staging=staging, piece_size=piece_size,
+        parallel_min_size=parallel_min_size, retry_wait=retry_wait,
     )
-    result = _transfer(url, dest_path, part_path, allow_resume=True, **kwargs)
-    if result.get("_restart"):
-        # The attempt to continue proved unusable (416 / wrong range / a gate
-        # failed on the stitched file) and has already cleaned up: ONE fresh
-        # request from zero. `allow_resume=False` can never ask for another.
-        result = _transfer(url, dest_path, part_path, allow_resume=False, **kwargs)
-        result["restarted"] = True
+    slot = max_connections > 1
+    if slot and not segmented.BUDGET.acquire(should_cancel):
+        return {"reason": "cancelled", "message": "Download cancelled.", "bytes_written": 0}
+    try:
+        result = _transfer(url, dest_path, allow_resume=True, max_connections=max_connections, **kwargs)
+        if result.get("_restart"):
+            # The attempt to continue (or to stitch pieces) proved unusable and
+            # has already cleaned up: ONE fresh request from zero.
+            # `allow_resume=False` can never ask for another.
+            single = bool(result.get("_single"))
+            result = _transfer(
+                url, dest_path, allow_resume=False, verify_sha=single,
+                max_connections=1 if single else max_connections, **kwargs,
+            )
+            result["restarted"] = True
+    finally:
+        if slot:
+            segmented.BUDGET.release()
     result.pop("_restart", None)
+    result.pop("_single", None)
     result.update(_timing_fields(timing))
     return result
+
+
+_CANCELLED = "Download cancelled."
+# A filesystem that cannot write at an offset (some FUSE mounts).
+_NO_OFFSET_WRITE_ERRNOS = frozenset({errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ESPIPE})
+
+
+def _strong_etag(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value and not value.startswith("W/") else None
+
+
+def _piece_opener(
+    url: str, first_response: Any, *, opener: Callable[..., Any], timeout: float, total: int, etag: Optional[str],
+) -> Callable[[int, int], Any]:
+    """`open_piece(start, end)` for `segmented.run`. Reuses the signed CDN URL
+    the first request resolved to (memory only -- never logged, stored or
+    returned); when that stops working it goes back to `url`, whose redirect
+    signs a fresh one. Every request goes through `opener`, so redirects keep
+    `_SafeRedirectHandler`."""
+    lock = threading.Lock()
+
+    def resolved_url(response: Any) -> Optional[str]:
+        geturl = getattr(response, "geturl", None)
+        final = geturl() if callable(geturl) else None
+        if isinstance(final, str) and final != url and _is_https(final) and _is_safe_redirect(final):
+            return final
+        return None
+
+    state = {"signed": resolved_url(first_response)}
+
+    def open_once(target: str, start: int, end: int) -> Any:
+        try:
+            response = opener(target, timeout, headers={"Range": f"bytes={start}-{end - 1}"})
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 416:
+                raise segmented.PieceError("mismatch", "HTTP 416", code)
+            raise segmented.PieceError("refused", f"HTTP {code}", code)
+        problem = None
+        if _is_html_content_type(response):
+            problem = segmented.PieceError("refused", "a web page instead of the file")
+        else:
+            now = _strong_etag(_header(response, "ETag"))
+            if (
+                _response_status(response) != 206
+                or _parse_content_range(_header(response, "Content-Range")) != (start, end - 1, total)
+                or (etag and now and now != etag)
+            ):
+                problem = segmented.PieceError("mismatch", "the server sent a different file or range")
+        if problem is not None:
+            segmented._close(response)
+            raise problem
+        return response
+
+    def open_piece(start: int, end: int) -> Any:
+        with lock:
+            signed = state["signed"]
+        if signed is not None:
+            try:
+                return open_once(signed, start, end)
+            except segmented.PieceError as exc:
+                if exc.code not in (401, 403) and exc.label != "a web page instead of the file":
+                    raise
+                with lock:  # expired -- resolve again from the original URL
+                    if state["signed"] == signed:
+                        state["signed"] = None
+        response = open_once(url, start, end)
+        with lock:
+            state["signed"] = resolved_url(response)
+        return response
+
+    return open_piece
 
 
 def _transfer(
     url: str,
     dest_path: str,
-    part_path: str,
     *,
     allow_resume: bool,
+    max_connections: int,
     max_size_bytes: int,
     timeout: float,
     chunk_size: int,
@@ -1124,208 +1283,433 @@ def _transfer(
     expected_sha256: Optional[str],
     clock: Callable[[], float],
     timing: Dict[str, Any],
+    phase_cb: Optional[Callable[[str, int, Optional[int]], None]],
+    staging: Optional[staging_mod.StagingPolicy],
+    piece_size: int,
+    parallel_min_size: int,
+    retry_wait: Callable[..., None],
+    verify_sha: bool = False,
 ) -> Dict[str, Any]:
-    """ONE request/transfer attempt. Returns the final result dict, or
-    `{"_restart": True}` (with `.part` already deleted) meaning "continuing
-    was impossible -- the caller should start over from zero"."""
+    """ONE attempt: pick where the partial lives, fill it, gate it, install
+    it. Returns the final result dict, or `{"_restart": True}` (partial already
+    deleted) meaning "start over from zero" (`_single`: without pieces)."""
     source = _source_id(url)
+    dest_part = part_path_for(dest_path)
+    part_path = dest_part
 
-    # -- decide whether we are continuing a previous partial file ----------
-    resume_from = 0
-    prior: Dict[str, Any] = {}
-    if allow_resume:
-        size = _file_size(part_path)
-        meta = _read_part_meta(part_path) if size > 0 else None
-        if meta is not None and meta.get("source") == source:
-            resume_from = size
-            prior = meta
-        else:
-            _cleanup_part(part_path)  # stale / unknown provenance -- never stitch
-    else:
+    # -- where does the partial live? --------------------------------------
+    staged = staging.staged_path(dest_path, source) if staging is not None else None
+    if staged is not None:
+        finish_beside = allow_resume and _meta_source(_read_part_meta(dest_part)) == source and _kept_bytes(dest_part) > 0
+        if not finish_beside and staging.prepare(os.path.dirname(staged)):
+            part_path = staged
+    is_staged = part_path != dest_part
+    copy_cached = is_staged and staging.copy_is_cached(dest_path)
+
+    def fall_back() -> None:
+        """Not enough local disk: nothing has been written yet."""
+        nonlocal part_path, is_staged
+        staging.release(part_path)
+        _cleanup_part(part_path)
+        part_path, is_staged = dest_part, False
         _cleanup_part(part_path)
 
-    headers: Optional[Dict[str, str]] = None
-    if resume_from:
-        headers = {"Range": f"bytes={resume_from}-"}
-        etag = prior.get("etag")
-        validator = etag if isinstance(etag, str) and etag and not etag.startswith("W/") else prior.get("last_modified")
-        if isinstance(validator, str) and validator:
-            headers["If-Range"] = validator
-
-    bytes_written = resume_from
-    loop_started: Optional[float] = None
-    total: Optional[int] = None
-    resumed = False
-    in_write = False
-    outcome: Optional[str] = None  # "cancelled" | "too_large"
-
-    def _fail(result: Dict[str, Any], *, keep: bool) -> Dict[str, Any]:
-        """Finish a failure: keep `.part` (and say so) when `keep` and bytes
-        are on disk, else delete it."""
-        kept = _file_size(part_path) if keep else 0
-        if kept > 0:
-            return {**result, "message": result.get("message", "") + _kept_note(kept), "kept_bytes": kept}
-        _cleanup_part(part_path)
-        return result
-
-    try:
-        with _open(opener, url, timeout, headers) as response:
-            # 🔒 2026-07-30 fix #2 -- checked BEFORE anything else: an HTML
-            # body is never a model file (see `_is_html_content_type`).
-            if _is_html_content_type(response):
-                _cleanup_part(part_path)
-                return _html_login_page_result()
-
-            status = _response_status(response)
-            mode = "wb"
-            if resume_from:
-                if status == 206:
-                    parsed = _parse_content_range(_header(response, "Content-Range"))
-                    new_etag = _header(response, "ETag")
-                    prior_etag = prior.get("etag")
-                    changed = bool(new_etag and isinstance(prior_etag, str) and prior_etag and new_etag != prior_etag)
-                    if parsed is None or parsed[0] != resume_from or changed:
+    def run_attempt() -> Dict[str, Any]:
+        # -- decide whether we are continuing a previous partial file ------
+        resume_from = 0
+        prior: Dict[str, Any] = {}
+        done: List[List[int]] = []  # completed ranges of a multi-part partial
+        multi_prior = False
+        if allow_resume:
+            size = _file_size(part_path)
+            meta = _read_part_meta(part_path) if size > 0 else None
+            if meta is not None and _meta_source(meta) == source:
+                prior = meta
+                if is_staged:  # in use from here on: no stale cleanup may take it
+                    staging.reserve(part_path, 0, force=True)
+                if "ranges" in meta:
+                    multi_prior = True
+                    done = _meta_ranges(meta, size)
+                    if not done:
                         _cleanup_part(part_path)
-                        return {"_restart": True}
-                    total = parsed[2]
-                    if total is None:
-                        length = _content_length(response)
-                        total = resume_from + length if length is not None else None
-                    mode = "ab"
-                    resumed = True
+                        prior, multi_prior = {}, False
+                    elif done[0][0] == 0:
+                        resume_from = done[0][1]
                 else:
-                    # 200 (or anything else that reached here): the server
-                    # ignored Range / If-Range said the file changed. Start
-                    # over on THIS response -- no extra request.
-                    bytes_written = 0
-                    resume_from = 0
-                    total = _content_length(response)
+                    resume_from = size
             else:
-                total = _content_length(response)
-
-            etag_now = _header(response, "ETag") or (prior.get("etag") if resumed else None)
-            last_modified_now = _header(response, "Last-Modified") or (prior.get("last_modified") if resumed else None)
-
-            in_write = True
-            with _timed_part_file(open(part_path, mode), timing, clock) as out:
-                _write_part_meta(part_path, {
-                    "etag": etag_now, "last_modified": last_modified_now, "total": total, "source": source,
-                })
-                in_write = False
-                if resumed and progress_cb is not None:
-                    progress_cb(bytes_written, total)
-                timing["entered"] = True
-                loop_started = clock()
-                while True:
-                    if should_cancel is not None and should_cancel():
-                        outcome = "cancelled"
-                        break
-                    with _timed(timing, "read_s", clock):
-                        chunk = response.read(chunk_size)
-                    if not chunk:
-                        break
-                    timing["bytes"] += len(chunk)
-                    bytes_written += len(chunk)
-                    if bytes_written > max_size_bytes:
-                        outcome = "too_large"
-                        break
-                    in_write = True
-                    with _timed(timing, "write_s", clock):
-                        out.write(chunk)
-                    in_write = False
-                    if progress_cb is not None:
-                        progress_cb(bytes_written, total)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 416 and headers is not None:
+                _cleanup_part(part_path)  # stale / unknown provenance -- never stitch
+        else:
             _cleanup_part(part_path)
-            return {"_restart": True}
-        result = {**_http_error_result(exc), "bytes_written": bytes_written}
-        return _fail(result, keep=exc.code in _TRANSIENT_HTTP_CODES)
-    except Exception as exc:  # noqa: BLE001 - degrade to a described failure, never raise
-        if isinstance(exc, OSError) and in_write and not isinstance(exc, urllib.error.URLError):
+
+        total: Optional[int] = None
+        bytes_written = sum(end - start for start, end in done) if multi_prior else resume_from
+
+        # Every byte already here (a failed copy from staging, or a run killed
+        # while verifying): no network at all.
+        if multi_prior:
+            total = prior.get("total") if isinstance(prior.get("total"), int) else None
+            if total is not None and done == [[0, total]]:
+                if is_staged:  # a finished file is copied however short space is
+                    staging.reserve(part_path, 0, total if copy_cached else 0, force=True)
+                return finish(total, total, resumed=True, multipart=False, verified=prior.get("verified_sha256"))
+
+        headers: Optional[Dict[str, str]] = None
+        if resume_from or multi_prior:
+            headers = {"Range": f"bytes={resume_from}-"}
+            etag = _strong_etag(prior.get("etag"))
+            validator = etag or prior.get("last_modified")
+            if isinstance(validator, str) and validator:
+                headers["If-Range"] = validator
+        elif max_connections > 1:
+            headers = {"Range": "bytes=0-"}  # the probe IS the download request
+
+        loop_started: Optional[float] = None
+        resumed = False
+        in_write = False
+        outcome: Optional[str] = None  # "cancelled" | "too_large"
+
+        def _fail(result: Dict[str, Any], *, keep: bool) -> Dict[str, Any]:
+            """Finish a failure: keep the partial (and say so) when `keep` and
+            bytes are on disk, else delete it."""
+            kept = _kept_bytes(part_path) if keep else 0
+            if kept > 0:
+                return {**result, "message": result.get("message", "") + _kept_note(kept), "kept_bytes": kept}
             _cleanup_part(part_path)
-            return {"reason": "write_error", "message": f"Could not write the file ({_describe_exc(exc)}).", "bytes_written": bytes_written}
-        result = _network_failure_result(exc, written=bytes_written, total=total, timeout=timeout)
-        return _fail(result, keep=True)
-    finally:
-        # After the `with`, so the part file's close is inside the total.
-        if loop_started is not None:
-            timing["loop_s"] += clock() - loop_started
+            return result
 
-    if outcome == "cancelled":
-        _cleanup_part(part_path)
-        return {"reason": "cancelled", "message": "Download cancelled.", "bytes_written": bytes_written}
-    if outcome == "too_large":
-        _cleanup_part(part_path)
-        return {
-            "reason": "too_large",
-            "message": f"This file exceeds the {max_size_bytes}-byte cap (stopped after {_fmt_bytes(bytes_written)}).",
-            "bytes_written": bytes_written,
-        }
+        def too_large_result(count: int) -> Dict[str, Any]:
+            _cleanup_part(part_path)
+            return {
+                "reason": "too_large",
+                "message": f"This file exceeds the {max_size_bytes}-byte cap (stopped after {_fmt_bytes(count)}).",
+                "bytes_written": count,
+            }
 
-    def _gate_failed(result: Dict[str, Any]) -> Dict[str, Any]:
-        _cleanup_part(part_path)
-        # A RESUMED file that fails a gate may simply have been stitched from
-        # the wrong bytes -- start over once. A fresh one reports as before.
-        return {"_restart": True} if resumed else result
+        def report(count: int, expected: Optional[int]) -> None:
+            if is_staged and expected:
+                staging.update(part_path, expected - count)
+            if progress_cb is not None:
+                progress_cb(count, expected)
 
-    # 🔒 2026-07-30 fix: integrity gates, ALL before the atomic rename.
-    #
-    # Gate 1 -- length. Short of the expected total = the connection ended
-    # early: RESUMABLE, keep the bytes. `total is None` (no length header)
-    # means the check can't run -- skipped, not failed.
-    if total is not None and bytes_written < total:
-        return _fail({
-            "reason": "incomplete",
-            "message": f"The download ended early {_at_phrase(bytes_written, total)} -- the server closed the connection before sending the whole file.",
-            "bytes_written": bytes_written,
-        }, keep=True)
-    if total is not None and bytes_written > total:
-        return _gate_failed({
-            "reason": "incomplete",
-            "message": f"The download is longer than expected: got {_fmt_bytes(bytes_written)}, the server announced {_fmt_bytes(total)}. The file was not saved.",
-            "bytes_written": bytes_written,
-        })
-
-    # Gate 2 -- safetensors header sanity (an HTML error page served with a
-    # correct `Content-Length` for itself).
-    if dest_path.lower().endswith(_SAFETENSORS_DEST_SUFFIXES):
-        if not local.is_valid_safetensors_header(part_path):
-            return _gate_failed({
-                "reason": "corrupt",
-                "message": (
-                    f"The {_fmt_bytes(bytes_written)} received are not a valid safetensors file "
-                    "(the header could not be read) -- Civitai may have served an error page. The file was not saved."
-                ),
-                "bytes_written": bytes_written,
-            })
-
-    # Gate 3 -- SHA256, only for a RESUMED file (hashing a multi-GB file is
-    # not free, and a fresh single-stream download has no splice to verify).
-    if resumed and isinstance(expected_sha256, str) and expected_sha256.strip():
         try:
-            actual = hashing.sha256_file(part_path)
-        except OSError:
-            actual = None
-        if actual is not None and actual.lower() != expected_sha256.strip().lower():
-            return _gate_failed({
-                "reason": "corrupt",
-                "message": "The resumed file's SHA256 does not match Civitai's. The file was not saved.",
+            with _open(opener, url, timeout, headers) as response:
+                # 🔒 2026-07-30 fix #2 -- checked BEFORE anything else: an HTML
+                # body is never a model file (see `_is_html_content_type`).
+                if _is_html_content_type(response):
+                    _cleanup_part(part_path)
+                    return _html_login_page_result()
+
+                status = _response_status(response)
+                parsed = _parse_content_range(_header(response, "Content-Range")) if status == 206 else None
+                new_etag = _header(response, "ETag")
+                mode = "wb"
+                if resume_from or multi_prior:
+                    if status == 206:
+                        prior_etag = prior.get("etag")
+                        changed = bool(new_etag and isinstance(prior_etag, str) and prior_etag and new_etag != prior_etag)
+                        if multi_prior and parsed is not None and parsed[2] != prior.get("total"):
+                            changed = True
+                        if parsed is None or parsed[0] != resume_from or changed:
+                            _cleanup_part(part_path)
+                            return {"_restart": True}
+                        total = parsed[2]
+                        if total is None:
+                            length = _content_length(response)
+                            total = resume_from + length if length is not None else None
+                        mode = "ab"
+                        resumed = True
+                    else:
+                        # 200 (or anything else that reached here): the server
+                        # ignored Range / If-Range said the file changed. Start
+                        # over on THIS response -- no extra request.
+                        bytes_written = 0
+                        resume_from = 0
+                        multi_prior, done = False, []
+                        total = _content_length(response)
+                elif status == 206 and headers is not None:
+                    if parsed is None or parsed[0] != 0:
+                        _cleanup_part(part_path)
+                        return {"_restart": True, "_single": True}
+                    total = parsed[2] if parsed[2] is not None else _content_length(response)
+                else:
+                    total = _content_length(response)
+
+                if total is not None and total > max_size_bytes and headers is not None and status == 206:
+                    return too_large_result(bytes_written)
+                if is_staged:
+                    remaining = (total or 0) - bytes_written
+                    copy = (total or 0) if copy_cached else 0
+                    fits = staging.reserve(part_path, remaining, copy)
+                    if not fits and resumed:
+                        # Don't throw a partial away over the copy allowance: a
+                        # failed copy keeps the finished file for a retry.
+                        fits = staging.reserve(part_path, remaining, copy, require_copy=False)
+                    if not fits:
+                        fall_back()  # not enough local disk for what is left
+                        if resumed:
+                            return {"_restart": True}
+                if is_staged:
+                    staging_mod.cleanup_stale(os.path.dirname(part_path), keep=part_path)
+
+                etag_now = new_etag or (prior.get("etag") if resumed else None)
+                last_modified_now = _header(response, "Last-Modified") or (prior.get("last_modified") if resumed else None)
+
+                # -- pieces? -----------------------------------------------
+                complete_206 = bool(parsed and parsed[2] is not None and parsed[1] == parsed[2] - 1)
+                pieces = multi_prior or (max_connections > 1 and complete_206 and total >= parallel_min_size)
+                if pieces:
+                    initial = done if multi_prior else ([[0, resume_from]] if resume_from else [])
+                    meta = {
+                        "etag": etag_now, "last_modified": last_modified_now, "total": total, "seg_source": source,
+                    }
+
+                    def save_ranges(ranges: List[List[int]]) -> None:
+                        _write_part_meta(part_path, {**meta, "ranges": ranges})
+
+                    in_write = True
+                    open(part_path, "ab").close()
+                    if not _write_part_meta(part_path, {**meta, "ranges": initial}):
+                        # Never leave a contiguous-style sidecar beside a file
+                        # about to become sparse.
+                        with contextlib.suppress(FileNotFoundError):
+                            os.remove(part_path + ".json")
+                    in_write = False
+                    if resumed:
+                        report(bytes_written, total)
+                    timing["entered"] = True
+                    timing["parallel"] = True
+                    loop_started = clock()
+                    outcome_ = segmented.run(
+                        part_path, total, initial,
+                        open_piece=_piece_opener(
+                            url, response, opener=opener, timeout=timeout, total=total, etag=_strong_etag(etag_now),
+                        ),
+                        first_response=response, max_connections=max_connections, save_ranges=save_ranges,
+                        piece_size=piece_size, chunk_size=chunk_size,
+                        progress=lambda count: report(count, total), should_cancel=should_cancel,
+                        clock=clock, retry_wait=retry_wait,
+                    )
+                    timing["bytes"] += outcome_["received"]
+                    timing["connections"] = outcome_["connections"]
+                    timing["loop_s"] += clock() - loop_started
+                    loop_started = None
+                    bytes_written = outcome_["written"]
+                    kind, error = outcome_["status"], outcome_["error"]
+                    if kind == "cancelled":
+                        _cleanup_part(part_path)
+                        return {"reason": "cancelled", "message": _CANCELLED, "bytes_written": bytes_written}
+                    if kind == "mismatch":
+                        _cleanup_part(part_path)
+                        return {"_restart": True, "_single": True}
+                    if kind == "write_error":
+                        _cleanup_part(part_path)
+                        if getattr(error, "errno", None) in _NO_OFFSET_WRITE_ERRNOS:
+                            return {"_restart": True, "_single": True}
+                        return {"reason": "write_error", "message": f"Could not write the file ({_describe_exc(error)}).", "bytes_written": bytes_written}
+                    if kind == "failed":
+                        code = error.code
+                        return _fail({
+                            "reason": "offline",
+                            "offline_reason": "rate_limited" if code == 429 else "unknown",
+                            "message": f"Connection dropped {_at_phrase(bytes_written, total)} ({error.label}).",
+                            "bytes_written": bytes_written,
+                        }, keep=code != 404)
+                    if _file_size(part_path) > total:
+                        os.truncate(part_path, total)
+                    segmented._close(response)  # don't hold it through verify/save
+                    return finish(bytes_written, total, resumed=resumed, multipart=True)
+
+                in_write = True
+                with _timed_part_file(open(part_path, mode), timing, clock) as out:
+                    _write_part_meta(part_path, {
+                        "etag": etag_now, "last_modified": last_modified_now, "total": total, "source": source,
+                    })
+                    in_write = False
+                    if resumed:
+                        report(bytes_written, total)
+                    timing["entered"] = True
+                    timing["connections"] = 1
+                    loop_started = clock()
+                    while True:
+                        if should_cancel is not None and should_cancel():
+                            outcome = "cancelled"
+                            break
+                        with _timed(timing, "read_s", clock):
+                            chunk = response.read(chunk_size)
+                        if not chunk:
+                            break
+                        timing["bytes"] += len(chunk)
+                        bytes_written += len(chunk)
+                        if bytes_written > max_size_bytes:
+                            outcome = "too_large"
+                            break
+                        in_write = True
+                        with _timed(timing, "write_s", clock):
+                            out.write(chunk)
+                        in_write = False
+                        report(bytes_written, total)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and headers is not None:
+                _cleanup_part(part_path)
+                # A fresh probe refused: ask again without any Range.
+                return {"_restart": True, "_single": not (resume_from or multi_prior)}
+            result = {**_http_error_result(exc), "bytes_written": bytes_written}
+            return _fail(result, keep=exc.code in _TRANSIENT_HTTP_CODES)
+        except Exception as exc:  # noqa: BLE001 - degrade to a described failure, never raise
+            if isinstance(exc, OSError) and in_write and not isinstance(exc, urllib.error.URLError):
+                _cleanup_part(part_path)
+                return {"reason": "write_error", "message": f"Could not write the file ({_describe_exc(exc)}).", "bytes_written": bytes_written}
+            result = _network_failure_result(exc, written=bytes_written, total=total, timeout=timeout)
+            return _fail(result, keep=True)
+        finally:
+            # After the `with`, so the part file's close is inside the total.
+            if loop_started is not None:
+                timing["loop_s"] += clock() - loop_started
+
+        if outcome == "cancelled":
+            _cleanup_part(part_path)
+            return {"reason": "cancelled", "message": _CANCELLED, "bytes_written": bytes_written}
+        if outcome == "too_large":
+            return too_large_result(bytes_written)
+
+        # Gate 1 -- length. Short of the expected total = the connection ended
+        # early: RESUMABLE, keep the bytes. `total is None` (no length header)
+        # means the check can't run -- skipped, not failed.
+        if total is not None and bytes_written < total:
+            return _fail({
+                "reason": "incomplete",
+                "message": f"The download ended early {_at_phrase(bytes_written, total)} -- the server closed the connection before sending the whole file.",
+                "bytes_written": bytes_written,
+            }, keep=True)
+        return finish(bytes_written, total, resumed=resumed, multipart=False)
+
+    def finish(
+        bytes_written: int, total: Optional[int], *, resumed: bool, multipart: bool, verified: Any = None,
+    ) -> Dict[str, Any]:
+        """The integrity gates, ALL before anything reaches `dest_path`, then
+        the install (a rename, or a copy from staging)."""
+
+        def gate_failed(result: Dict[str, Any]) -> Dict[str, Any]:
+            _cleanup_part(part_path)
+            # A stitched file that fails may just be stitched from the wrong
+            # bytes -- start over once. A fresh one reports as before.
+            if multipart:
+                return {"_restart": True, "_single": True}
+            return {"_restart": True} if resumed and allow_resume else result
+
+        if total is not None and (bytes_written > total or (multipart and _file_size(part_path) != total)):
+            return gate_failed({
+                "reason": "incomplete",
+                "message": f"The download is longer than expected: got {_fmt_bytes(bytes_written)}, the server announced {_fmt_bytes(total)}. The file was not saved.",
                 "bytes_written": bytes_written,
             })
 
-    try:
-        with _timed(timing, "finalize_s", clock):
-            os.replace(part_path, dest_path)
-    except OSError as exc:
-        _cleanup_part(part_path)
-        return {"reason": "write_error", "message": f"Could not finalise the download ({_describe_exc(exc)}).", "bytes_written": bytes_written}
-    try:
-        os.remove(part_path + ".json")
-    except OSError:
-        pass
+        # Gate 2 -- safetensors header sanity (an HTML error page served with a
+        # correct `Content-Length` for itself).
+        if dest_path.lower().endswith(_SAFETENSORS_DEST_SUFFIXES):
+            if not local.is_valid_safetensors_header(part_path):
+                return gate_failed({
+                    "reason": "corrupt",
+                    "message": (
+                        f"The {_fmt_bytes(bytes_written)} received are not a valid safetensors file "
+                        "(the header could not be read) -- Civitai may have served an error page. The file was not saved."
+                    ),
+                    "bytes_written": bytes_written,
+                })
 
-    return {"reason": "ok", "message": "", "bytes_written": bytes_written}
+        # Gate 3 -- SHA256, only for a stitched file (hashing multiple GB is
+        # not free, and a fresh single stream has no splice to verify).
+        expected = expected_sha256.strip().lower() if isinstance(expected_sha256, str) else ""
+        already = bool(expected) and verified == expected
+        if expected and (resumed or multipart or verify_sha) and not already:
+            if phase_cb is not None:
+                phase_cb("verifying", 0, None)
+
+            def check_cancel() -> None:
+                if should_cancel is not None and should_cancel():
+                    raise staging_mod.CopyCancelled()
+
+            started = clock()
+            try:
+                actual = hashing.sha256_file(part_path, on_chunk=check_cancel)
+            except staging_mod.CopyCancelled:
+                _cleanup_part(part_path)
+                return {"reason": "cancelled", "message": _CANCELLED, "bytes_written": bytes_written}
+            except OSError:
+                actual = None
+            finally:
+                timing["verify_s"] = (timing["verify_s"] or 0.0) + clock() - started
+            if actual is not None and actual.lower() != expected:
+                return gate_failed({
+                    "reason": "corrupt",
+                    "message": "The downloaded file's SHA256 does not match Civitai's. The file was not saved.",
+                    "bytes_written": bytes_written,
+                })
+            already = actual is not None
+
+        if is_staged:
+            return install_staged(bytes_written, expected if already else None)
+        try:
+            with _timed(timing, "finalize_s", clock):
+                os.replace(part_path, dest_path)
+        except OSError as exc:
+            _cleanup_part(part_path)
+            return {"reason": "write_error", "message": f"Could not finalise the download ({_describe_exc(exc)}).", "bytes_written": bytes_written}
+        with contextlib.suppress(OSError):
+            os.remove(part_path + ".json")
+        return {"reason": "ok", "message": "", "bytes_written": bytes_written}
+
+    def install_staged(bytes_written: int, verified: Optional[str]) -> Dict[str, Any]:
+        size = _file_size(part_path)
+        # Marks the staged file finished, so a retry only copies.
+        _write_part_meta(part_path, {
+            "seg_source": source, "total": size, "ranges": [[0, size]], "verified_sha256": verified,
+        })
+        if phase_cb is not None:
+            phase_cb("saving", 0, size)
+        started = clock()
+        # A sidecar left from another run must never describe this copy.
+        with contextlib.suppress(OSError):
+            os.remove(dest_part + ".json")
+
+        def kept_failure(why: str) -> Dict[str, Any]:
+            _cleanup_part(dest_part)
+            return {
+                "reason": "write_error",
+                "message": f"Downloaded, but {why}. The finished file is kept on local disk -- Retry only copies it.",
+                "bytes_written": bytes_written, "kept_bytes": size,
+            }
+
+        try:
+            copied = staging_mod.copy_file(
+                part_path, dest_part, should_cancel=should_cancel,
+                on_progress=None if phase_cb is None else lambda count: phase_cb("saving", count, size),
+            )
+            if copied != size or os.path.getsize(dest_part) != size:
+                return kept_failure("the copy to the destination came out the wrong size")
+            if should_cancel is not None and should_cancel():
+                raise staging_mod.CopyCancelled()
+            if os.path.exists(dest_path):
+                return kept_failure("a file with this name appeared at the destination and was not overwritten")
+            with _timed(timing, "finalize_s", clock):
+                os.replace(dest_part, dest_path)
+        except staging_mod.CopyCancelled:
+            _cleanup_part(dest_part)
+            _cleanup_part(part_path)
+            return {"reason": "cancelled", "message": _CANCELLED, "bytes_written": bytes_written}
+        except OSError as exc:
+            return kept_failure(f"couldn't copy it to the destination ({_describe_exc(exc)})")
+        finally:
+            timing["save_s"] = (timing["save_s"] or 0.0) + clock() - started
+        _cleanup_part(part_path)
+        return {"reason": "ok", "message": "", "bytes_written": bytes_written}
+
+    try:
+        return run_attempt()
+    finally:
+        if staged is not None:
+            staging.release(staged)
 
 
 # ---------------------------------------------------------------------------
@@ -1744,23 +2128,44 @@ class _SpeedMeter:
 
 
 def _rate_fields(job: Dict[str, Any], now: float) -> Dict[str, Optional[int]]:
-    """`speed_bps`/`eta_s` for `job`; both `None` unless it is downloading and
-    there are bytes still to come."""
+    """`speed_bps`/`eta_s` for `job`'s CURRENT phase (network bytes while
+    downloading, copied bytes while saving); both `None` unless it is running
+    and there are bytes still to come."""
     none: Dict[str, Optional[int]] = {"speed_bps": None, "eta_s": None}
     meter = job.get("meter")
     if job["status"] != "downloading" or meter is None:
         return none
-    total = job["total"]
-    if total and job["bytes"] >= total:
+    phase = job.get("phase")
+    if phase == "verifying":
+        return none
+    done, total = (job["saved_bytes"], job["save_total"]) if phase == "saving" else (job["bytes"], job["total"])
+    if total and done >= total:
         return none  # all bytes are in; only the finishing steps remain
     speed = meter.speed(now)
     if speed is None:
         return none
-    eta = int(math.ceil((total - job["bytes"]) / speed)) if total and speed >= _ETA_MIN_BPS else None
+    eta = int(math.ceil((total - done) / speed)) if total and speed >= _ETA_MIN_BPS else None
     return {"speed_bps": int(round(speed)), "eta_s": eta}
 
 
-_TIMING_JOB_KEYS = ("avg_bps", "read_s", "write_s", "finalize_s")
+_TIMING_JOB_KEYS = ("avg_bps", "read_s", "write_s", "finalize_s", "download_s", "verify_s", "save_s", "connections")
+
+
+def _phase_fields(job: Dict[str, Any]) -> Dict[str, Any]:
+    running = job["status"] == "downloading"
+    return {
+        "phase": job.get("phase") if running else None,
+        "saved_bytes": job.get("saved_bytes") if running else None,
+        "save_total": job.get("save_total") if running else None,
+    }
+
+
+def _accepts(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind == p.VAR_KEYWORD for p in params)
 
 
 class DownloadManager:
@@ -1799,13 +2204,20 @@ class DownloadManager:
         self,
         max_concurrent: int = 1,
         *,
-        stream_fn: Callable[..., Dict[str, Any]] = stream_download,
+        stream_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        staging: Optional[staging_mod.StagingPolicy] = None,
         preview_opener: Optional[Callable[[str, float], Any]] = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._lock = threading.Lock()
         self._clock = clock  # monotonic; only for the speed/ETA maths
+        self._staging = staging or staging_mod.StagingPolicy()
+        if stream_fn is None:  # the live downloader: parallel pieces + staging
+            stream_fn = functools.partial(
+                stream_download, max_connections=segmented.MAX_CONNECTIONS_PER_FILE, staging=self._staging,
+            )
         self._stream_fn = stream_fn
+        self._reports_phase = _accepts(stream_fn, "phase_cb")
         # The one seam a test injects a fake image-fetch opener through
         # (`finalize_successful_download`'s own `preview_opener` param) --
         # `None` (the default, same as everywhere else in this module) means
@@ -1866,6 +2278,7 @@ class DownloadManager:
             job["status"] = "downloading"
             job["started_at"] = time.time()
             job["meter"] = _SpeedMeter()  # fresh per run, so a retry starts clean
+            job.update({"phase": "downloading", "saved_bytes": None, "save_total": None})
             self._running.add(id(job))
             thread = threading.Thread(
                 target=self._run, args=(job,),
@@ -1890,12 +2303,25 @@ class DownloadManager:
                     job["total"] = total
                     job["meter"].add(self._clock(), bytes_written)
 
+        def phase_cb(phase: str, done: int, total: Optional[int]) -> None:
+            with self._lock:
+                if self._jobs.get(job_id) is not job:
+                    return
+                if job["phase"] != phase:
+                    job["phase"] = phase
+                    job["meter"] = _SpeedMeter()  # speed/ETA never mix phases
+                if phase == "saving":
+                    job["saved_bytes"], job["save_total"] = done, total
+                    job["meter"].add(self._clock(), done)
+
         result: Dict[str, Any] = {"reason": "offline", "message": "Download failed.", "bytes_written": 0}
         try:
             try:
                 extra: Dict[str, Any] = {}
                 if job.get("sha256"):
                     extra["expected_sha256"] = job["sha256"]
+                if self._reports_phase:
+                    extra["phase_cb"] = phase_cb
                 result = self._stream_fn(
                     job["url"], job["dest_path"],
                     max_size_bytes=job["max_size_bytes"],
@@ -1987,7 +2413,8 @@ class DownloadManager:
         `url_factory` (optional) rebuilds the fetch URL -- INCLUDING the
         credential, resolved at call time -- for `retry()`: the user may have
         added an API key after a `key_required` failure. `sha256` (optional)
-        is the file's expected digest, verified on RESUMED transfers.
+        is the file's expected digest, verified on RESUMED and multi-part
+        transfers.
 
         Refuses (`already_queued`) when ANOTHER queued/downloading job
         already targets the same `dest_path`: two writers on one `.part`
@@ -2063,7 +2490,10 @@ class DownloadManager:
                 new_url = factory()
             except Exception:  # noqa: BLE001 - fall back to the stored URL
                 new_url = None
-        kept = _file_size(part_path_for(dest_path))
+        kept = _kept_bytes(part_path_for(dest_path))
+        staged = self._staging.staged_path(dest_path, _source_id(job["url"]))
+        if not kept and staged:
+            kept = _kept_bytes(staged)
 
         with self._lock:
             if self._jobs.get(job_id) is not job or _public_status(job["status"]) not in ("error", "cancelled"):
@@ -2095,10 +2525,12 @@ class DownloadManager:
         """Every known job, newest first -- `{"jobs": [{"job_id", "status",
         "bytes", "total", "message", "meta", "created_at", "started_at",
         "finished_at", "speed_bps", "eta_s", "avg_bps", "read_s", "write_s",
-        "finalize_s"}]}`, `status` one of `queued|downloading|ok|error|
+        "finalize_s", "download_s", "verify_s", "save_s", "connections",
+        "phase", "saved_bytes", "save_total"}]}`, `status` one of `queued|downloading|ok|error|
         cancelled` (the detailed failure reason is in `message`; `progress()`
         keeps the detailed status). `speed_bps`/`eta_s` are only set while
-        downloading; the last four only once a run that read bytes finished."""
+        downloading, as are `phase` (`downloading|verifying|saving`) and the
+        save progress; the timing keys only once a run has finished."""
         with self._lock:
             now = self._clock()
             ordered = sorted(self._jobs.values(), key=lambda j: j["seq"], reverse=True)
@@ -2109,6 +2541,7 @@ class DownloadManager:
                     "meta": j["meta"], "created_at": j["created_at"],
                     "started_at": j["started_at"], "finished_at": j["finished_at"],
                     **_rate_fields(j, now),
+                    **_phase_fields(j),
                     **{key: j.get(key) for key in _TIMING_JOB_KEYS},
                 }
                 for j in ordered
@@ -2127,7 +2560,8 @@ class DownloadManager:
         """The current state of `job_id` -- `{"reason": "ok", "status":
         "queued"|"downloading"|"ok"|"cancelled"|"too_large"|"key_required"|
         "offline"|"write_error", "bytes": int, "total": int|None, "message":
-        str, "speed_bps": int|None, "eta_s": int|None}`, or
+        str, "speed_bps": int|None, "eta_s": int|None, "phase": str|None,
+        "saved_bytes": int|None, "save_total": int|None}`, or
         `{"reason": "unknown_job"}` if `job_id` isn't a job this
         manager knows about (never started, or pruned/cleared)."""
         with self._lock:
@@ -2136,7 +2570,7 @@ class DownloadManager:
                 return {"reason": "unknown_job", "message": "No such download job."}
             return {
                 "reason": "ok", "status": job["status"], "bytes": job["bytes"], "total": job["total"],
-                "message": job["message"], **_rate_fields(job, self._clock()),
+                "message": job["message"], **_rate_fields(job, self._clock()), **_phase_fields(job),
             }
 
     def cancel(self, job_id: Any) -> Dict[str, Any]:

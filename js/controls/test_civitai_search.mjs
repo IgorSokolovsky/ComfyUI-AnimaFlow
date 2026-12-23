@@ -45,6 +45,8 @@ import {
   downloadWasAccepted,
   isActiveDownloadStatus,
   downloadProgressLabel,
+  jobPercent,
+  pollBackoffMs,
   formatSpeed,
   formatTimeLeft,
   startDownloadJob,
@@ -3751,6 +3753,96 @@ await asyncTest("a poll tick carries speed_bps/eta_s onto the job and patches th
     assert.equal(findAll(handle.overlay, "wtn-cs-card")[0], card, "the card was not rebuilt");
     assert.equal(label.textContent, "42% · 34 MB/s · 2m left", "the same label node was written to");
     handle.close();
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+// ---- phases, and polls that get no answer --------------------------------
+
+test("downloadProgressLabel / jobPercent: verifying and saving phases", () => {
+  const job = { status: "downloading", bytes: 100, total: 100 };
+  assert.equal(downloadProgressLabel({ ...job, phase: "verifying" }), "Verifying…");
+  const saving = { ...job, phase: "saving", saved_bytes: 40, save_total: 100, speed_bps: 90 * 1024 * 1024, eta_s: 9 };
+  assert.equal(downloadProgressLabel(saving), "Saving 40% · 90 MB/s");
+  assert.equal(jobPercent(saving), 40);
+  assert.equal(jobPercent({ ...job, bytes: 5, phase: "downloading" }), 5);
+  assert.deepEqual([1, 2, 3, 9].map((n) => pollBackoffMs(800, n)), [1600, 3200, 6400, 6400]);
+});
+
+await asyncTest("poll loop: failed, non-200 and malformed polls keep the job (stale speed blanked); it recovers and ends normally", async () => {
+  _resetDownloadStateForTests();
+  const good = { reason: "ok", status: "downloading", bytes: 50, total: 100, speed_bps: 10, eta_s: 5, message: "" };
+  const script = [
+    () => jsonResponse(good),
+    () => { throw new Error("network down"); },
+    () => ({ ok: false, status: 502, json: async () => ({ reason: "unknown_job" }) }),
+    () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("<html>"); } }),
+    () => jsonResponse({ reason: "ok" }),
+    () => jsonResponse({ reason: "offline" }),
+    () => jsonResponse({ ...good, bytes: 80 }),
+    () => jsonResponse({ ...good, status: "offline", message: "Connection dropped." }),
+  ];
+  let polls = 0;
+  stubFetch(async (url) => {
+    if (String(url).includes("/download/start")) {
+      return jsonResponse({ reason: "started", job_id: "pf-1" });
+    }
+    polls += 1;
+    return (script.shift() || (() => jsonResponse({ reason: "unknown_job" })))();
+  });
+  const seen = [];
+  subscribeDownloadState((job) => seen.push(job ? { ...job } : null));
+  try {
+    await startDownloadJob({ kind: "loras", filename: "m.safetensors", downloadUrl: "u", key: "1:1" }, 2);
+    const start = Date.now();
+    while (getDownloadStateForKey("1:1") && Date.now() - start < 3000) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(getDownloadStateForKey("1:1"), null, "the job's own terminal status ends it");
+    assert.equal(polls, 8);
+    const failed = seen.slice(2, 7);
+    assert.equal(failed.length, 5);
+    for (const job of failed) {
+      assert.deepEqual([job.status, job.bytes, job.speed_bps, job.eta_s], ["downloading", 50, null, null]);
+    }
+    assert.equal(seen[7].bytes, 80);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(polls, 8, "no loop left running");
+  } finally {
+    restoreFetch();
+    _resetDownloadStateForTests();
+  }
+});
+
+await asyncTest("poll loop: unknown_job ends it, and a job dropped mid-backoff stops polling", async () => {
+  _resetDownloadStateForTests();
+  let polls = 0;
+  let reply = { reason: "unknown_job" };
+  stubFetch(async (url) => {
+    if (String(url).includes("/download/start")) {
+      return jsonResponse({ reason: "started", job_id: "pf-2" });
+    }
+    polls += 1;
+    return jsonResponse(reply);
+  });
+  try {
+    await startDownloadJob({ kind: "loras", filename: "a.safetensors", downloadUrl: "u", key: "2:2" }, 2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getDownloadStateForKey("2:2"), null);
+    assert.equal(polls, 1);
+    reply = { reason: "offline" };
+    await startDownloadJob({ kind: "loras", filename: "b.safetensors", downloadUrl: "u", key: "3:3" }, 2);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(getDownloadStateForKey("3:3"), "never gives up while tracked");
+    _resetDownloadStateForTests();
+    const after = polls;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(polls <= after + 1, "at most the one poll already in flight");
+    const settled = polls;
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(polls, settled, "no loop left running");
   } finally {
     restoreFetch();
     _resetDownloadStateForTests();

@@ -17,23 +17,29 @@ a configurable `chunk_size` rather than upstream's hardcoded literal.
 from __future__ import annotations
 
 import hashlib
+from typing import Callable, Optional
 
 # 1 MiB -- large enough that the per-chunk overhead is negligible, small
 # enough that memory use stays flat regardless of how big the file is.
 _DEFAULT_CHUNK_SIZE = 1024 * 1024
 
 
-def sha256_file(path: str, *, chunk_size: int = _DEFAULT_CHUNK_SIZE) -> str:
+def sha256_file(
+    path: str, *, chunk_size: int = _DEFAULT_CHUNK_SIZE, on_chunk: Optional[Callable[[], None]] = None,
+) -> str:
     """Hex SHA256 digest of the file at `path`, read `chunk_size` bytes at a
     time -- a several-GB checkpoint must never be loaded whole into memory
     just to fingerprint it. Raises `OSError` (or a subclass, e.g.
     `FileNotFoundError`) for a missing/unreadable file; catching that is the
     caller's job, same as any other filesystem call -- this module makes no
-    attempt to guess or paper over a reason.
+    attempt to guess or paper over a reason. `on_chunk` runs before each
+    chunk is hashed; raising from it abandons the digest (cancellation).
     """
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(chunk_size), b""):
+            if on_chunk is not None:
+                on_chunk()
             digest.update(chunk)
     return digest.hexdigest()
 

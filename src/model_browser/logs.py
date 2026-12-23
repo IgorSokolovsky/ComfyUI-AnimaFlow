@@ -291,6 +291,8 @@ def _format_download_summary_impl(
     *, file_name: Any, reason: str, bytes_written: int = 0, duration_ms: Optional[float] = None,
     read_s: Optional[float] = None, write_s: Optional[float] = None,
     finalize_s: Optional[float] = None, avg_bps: Optional[float] = None,
+    download_s: Optional[float] = None, verify_s: Optional[float] = None,
+    save_s: Optional[float] = None, connections: Optional[int] = None,
 ) -> str:
     name_text = file_name if isinstance(file_name, str) and file_name else "(unknown file)"
     duration_text = f", duration={float(duration_ms):.0f}ms" if duration_ms is not None else ""
@@ -303,6 +305,14 @@ def _format_download_summary_impl(
     )
     if avg_bps is not None:
         timing_text += f", avg={float(avg_bps) / 1024 ** 2:.1f}MB/s"
+    # Wall time per phase.
+    timing_text += "".join(
+        f", {label}={float(value):.1f}s"
+        for label, value in (("download", download_s), ("verify", verify_s), ("save", save_s))
+        if value is not None
+    )
+    if connections is not None:
+        timing_text += f", connections={int(connections)}"
     return (
         f"[AnimaFlow] Model Browser download: file='{name_text}', status={reason}, "
         f"bytes={int(bytes_written)}{duration_text}{timing_text}"
