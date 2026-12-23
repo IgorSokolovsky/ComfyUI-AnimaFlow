@@ -381,6 +381,16 @@ the call on scope. They are small; none is forgotten, none was done by assumptio
 Shipped and green, **not yet confirmed by the owner from the UI**. Nothing leaves this section on an
 assistant's or a reviewer's judgement — see the rule at the top.
 
+### 2026-12-23 — pushed, awaiting the owner's own check
+
+| Item | Commit |
+|---|---|
+| **Download speed and time left**, on cards, banners and the Downloads tab. | `6e85865` |
+| **Parallel download parts, and local disk first when models live on Drive.** Up to 4 connections per file. Measured on a Mac against Civitai only: 31.5 → 46-49 MB/s on a 228 MB file. *Still to check on Colab: that Drive is detected (the card shows Saving), and the copy speed.* | `f6c5e82` |
+| **Progress no longer vanishes mid-download** when one progress check fails. | `f6c5e82` |
+| **Colab launcher sweep**: pip merges into Drive deps instead of clobbering shared folders, broken model downloads are caught, damaged config is recovered, failed pulls are reported, status is measured. | `01e7180` |
+| **Colab keep-alive and tunnel password**, both off by default. *Still to check: that keep-alive stops the disconnects, that the secret can be read from the panel, and that live progress works after logging in.* | `01e7180` |
+
 ### 2026-08-05 — pushed, awaiting the owner's own check
 
 | Item | Commit |
