@@ -385,12 +385,10 @@ assistant's or a reviewer's judgement — see the rule at the top.
 
 | Item | Commit |
 |---|---|
-| **Download speed and time left**, on cards, banners and the Downloads tab. | `6e85865` |
-| **Parallel download parts, and local disk first when models live on Drive.** Up to 4 connections per file. Measured on a Mac against Civitai only: 31.5 → 46-49 MB/s on a 228 MB file. *Still to check on Colab: that Drive is detected (the card shows Saving), and the copy speed.* | `f6c5e82` |
-| **Progress no longer vanishes mid-download** when one progress check fails. | `f6c5e82` |
 | **Colab launcher sweep**: pip merges into Drive deps instead of clobbering shared folders, broken model downloads are caught, damaged config is recovered, failed pulls are reported, status is measured. | `01e7180` |
 | **The pinggy token comes from the `PINGGY_TOKEN` Colab Secret**, no longer saved on Drive. *Still to check on Colab: that the panel reads the secret and reports removing the old saved token.* | `fbeb503` |
-| **Colab keep-alive and tunnel password**, both off by default. *Still to check: that keep-alive stops the disconnects, that the secret can be read from the panel, and that live progress works after logging in.* | `01e7180` |
+| **Colab tunnel password**, off by default. *Still to check: that the secret is read, and that live progress works after logging in.* | `01e7180` |
+| **Keep-alive as notebook cell 4, ⓘ help that opens under its row, and no pinggy token field.** The owner already runs the same loop by hand and reports it works; the new cell and layout are unchecked on Colab. | `456c310` |
 
 ### 2026-08-05 — pushed, awaiting the owner's own check
 
@@ -506,6 +504,14 @@ assistant's or a reviewer's judgement — see the rule at the top.
 
 **Suites as of 2026-07-30: Python 907 (1 skip), JS 1380, 5 auto-loaded `.js`, 8 nodes.** These only
 ever grow — re-count rather than trusting the number.
+
+> ### ✅ Faster Civitai downloads, with speed and time left (owner, 2026-12-23: *"work great"*)
+>
+> `6e85865` · `f6c5e82`. Live speed and ETA, up to 4 connections per file, local disk first when models
+> live on Drive, and progress that survives a failed poll. Confirmed on Colab with a 19 GB model:
+> downloaded in 7m 14s over 4 connections (avg 44.9 MB/s), verified in 58s, saved to Drive in 1m 33s.
+> So Drive is detected and staging works there. No single-connection run of the same file was taken, so
+> the size of the gain on Colab is not known.
 
 > ### ✅ Local previews render again, end to end (owner, 2026-08-05)
 >
