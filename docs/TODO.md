@@ -389,6 +389,7 @@ assistant's or a reviewer's judgement — see the rule at the top.
 | **Parallel download parts, and local disk first when models live on Drive.** Up to 4 connections per file. Measured on a Mac against Civitai only: 31.5 → 46-49 MB/s on a 228 MB file. *Still to check on Colab: that Drive is detected (the card shows Saving), and the copy speed.* | `f6c5e82` |
 | **Progress no longer vanishes mid-download** when one progress check fails. | `f6c5e82` |
 | **Colab launcher sweep**: pip merges into Drive deps instead of clobbering shared folders, broken model downloads are caught, damaged config is recovered, failed pulls are reported, status is measured. | `01e7180` |
+| **The pinggy token comes from the `PINGGY_TOKEN` Colab Secret**, no longer saved on Drive. *Still to check on Colab: that the panel reads the secret and reports removing the old saved token.* | `fbeb503` |
 | **Colab keep-alive and tunnel password**, both off by default. *Still to check: that keep-alive stops the disconnects, that the secret can be read from the panel, and that live progress works after logging in.* | `01e7180` |
 
 ### 2026-08-05 — pushed, awaiting the owner's own check
