@@ -20,6 +20,7 @@ from .nodes.controls.control_panel import AnimaControlPanel
 from .nodes.controls.loader_panel import AnimaLoaderPanel
 from .nodes.controls.lora_loader import AnimaLoraLoader
 from .nodes.prompt_rules.prompt_rules import PromptRulesClip, PromptRulesText
+from .nodes.story.studio import AnimaStoryStudio
 
 # Registers the `/wtn/rules/*` aiohttp routes as an import side effect (see
 # `src/prompt_rules/api/rules_api.py`); guarded there so this import is a
@@ -57,6 +58,9 @@ from .src.model_browser import api as _model_browser_api  # noqa: F401
 # aiohttp app.
 from .src.web_cache import api as _web_cache_api  # noqa: F401
 
+# Registers the `/wtn/story/*` routes for the Story Studio node.
+from .src.story import api as _story_api  # noqa: F401
+
 NODE_CLASS_MAPPINGS: dict[str, type] = {
     "PromptRulesClip": PromptRulesClip,
     "PromptRulesText": PromptRulesText,
@@ -66,6 +70,7 @@ NODE_CLASS_MAPPINGS: dict[str, type] = {
     "AnimaContextBridge": AnimaContextBridge,
     "AnimaGenerator": AnimaGenerator,
     "AnimaPreview": AnimaPreview,
+    "AnimaStoryStudio": AnimaStoryStudio,
 }
 NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = {
     "PromptRulesClip": "Prompt Rules (CLIP)",
@@ -76,6 +81,7 @@ NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = {
     "AnimaContextBridge": "Anima Context Bridge",
     "AnimaGenerator": "Anima Generator",
     "AnimaPreview": "Anima Preview",
+    "AnimaStoryStudio": "Story Studio (test)",
 }
 
 WEB_DIRECTORY = "./js"

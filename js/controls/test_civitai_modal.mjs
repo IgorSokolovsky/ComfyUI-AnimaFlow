@@ -1655,11 +1655,11 @@ await asyncTest("openCivitaiModal: sessionGatedKeys() learning is shared with ci
 });
 
 // =========================================================================
-// The 5-auto-loaded-.js ceiling (`.claude/CLAUDE.md`) -- this feature adds
+// The auto-loaded-.js ceiling (6 with js/story/, owner approved) -- this feature adds
 // zero new auto-loaded `.js` files; the modal is a lazily-imported `.mjs`.
 // =========================================================================
 
-test("still exactly 5 auto-loaded .js files in js/ (the pack-wide ceiling)", () => {
+test("still exactly 6 auto-loaded .js files in js/ (the pack-wide ceiling)", () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const jsRoot = path.resolve(here, "..");
   const found = [];
@@ -1674,10 +1674,10 @@ test("still exactly 5 auto-loaded .js files in js/ (the pack-wide ceiling)", () 
     }
   };
   walk(jsRoot);
-  assert.equal(found.length, 5, `expected exactly 5 auto-loaded .js files, found ${found.length}: ${found.join(", ")}`);
+  assert.equal(found.length, 6, `expected exactly 6 auto-loaded .js files, found ${found.length}: ${found.join(", ")}`);
 });
 
-test("civitai_modal.mjs itself is NOT one of the 5 auto-loaded .js files", () => {
+test("civitai_modal.mjs itself is NOT one of the auto-loaded .js files", () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   assert.ok(fs.existsSync(path.join(here, "civitai_modal.mjs")));
   assert.ok(!fs.existsSync(path.join(here, "civitai_modal.js")));
