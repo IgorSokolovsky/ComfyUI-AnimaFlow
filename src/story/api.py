@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+import time
 import traceback
 
 from .fill import FillError, fill_clip, fill_picture
+from .memory import free_memory
 from .takes import TakeError, keep_takes, list_takes, use_picture
 
 HEADER = "X-Story-Studio"
@@ -63,6 +65,29 @@ def takes_impl(payload, output_dir=None):
     return {"takes": list_takes(output_dir, payload.get("project"))}
 
 
+def _comfy_memory():
+    """The prompt queue and a reader of free memory, both only inside ComfyUI."""
+    import torch
+    from comfy import model_management
+    from server import PromptServer
+
+    def read_free():
+        device = model_management.get_torch_device()
+        return (
+            int(model_management.get_free_memory(device)),
+            int(model_management.get_free_memory(torch.device("cpu"))),
+        )
+
+    return PromptServer.instance.prompt_queue, read_free
+
+
+def free_impl(payload, queue=None, read_free=None):
+    _check_keys(payload, set())
+    if queue is None:
+        queue, read_free = _comfy_memory()
+    return free_memory(queue, read_free, time.sleep, time.monotonic)
+
+
 def respond(impl, payload):
     """Run one impl and return (body, status)."""
     try:
@@ -108,6 +133,10 @@ try:
     @routes.post("/wtn/story/takes")
     async def _route_takes(request):
         return await _handle(request, takes_impl)
+
+    @routes.post("/wtn/story/free")
+    async def _route_free(request):
+        return await _handle(request, free_impl)
 
 except Exception:  # noqa: BLE001 - not running inside ComfyUI
     pass

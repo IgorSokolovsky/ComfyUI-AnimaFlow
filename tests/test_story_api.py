@@ -83,6 +83,27 @@ def test_unexpected_error_hides_details():
     assert records and "RuntimeError" in records[0] and "private-story" not in records[0]
 
 
+def test_free_takes_an_empty_payload_and_the_header():
+    class Queue:
+        currently_running = {1: "item"}
+        flags = []
+
+        def set_flag(self, name, value):
+            self.flags.append(name)
+
+    queue = Queue()
+    body, status = api.respond(lambda p: api.free_impl(p, queue, lambda: (0, 0)), {})
+    assert (body, status) == ({"state": "after_run"}, 200)
+    assert queue.flags == ["unload_models", "free_memory"]
+    for payload in ({"now": True}, {"prompt": "x"}, [], None):
+        assert api.respond(lambda p: api.free_impl(p, queue, lambda: (0, 0)), payload)[1] == 400
+    assert len(queue.flags) == 2
+    with open(api.__file__, encoding="utf-8") as stream:
+        source = stream.read()
+    assert "return await _handle(request, free_impl)" in source
+    assert source.index("if not allowed(request.headers)") < source.index("payload = await request.json()")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

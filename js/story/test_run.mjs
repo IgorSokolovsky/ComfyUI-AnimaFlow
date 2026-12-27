@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 
 import {
   Studio, buttonStates, captureCanvas, convertUi, detectFormat, ensureProjectId, historyResult,
-  isOwnEvent, missingNodeTypes, pickPicture, progressText, queueErrorText,
+  freeText, isOwnEvent, missingNodeTypes, pickPicture, progressText, queueErrorText,
 } from "./run.mjs";
 
 const tests = [];
@@ -40,14 +40,15 @@ const summary = (s) => ({
 
 test("buttons in each state", () => {
   const states = (extra) => summary(buttonStates({ ...idle, ...extra }));
-  assert.deepEqual(states({ hasPictureWorkflow: false, hasVideoWorkflow: false }), { enabled: [], primary: [] });
-  assert.deepEqual(states({}), { enabled: ["picture"], primary: ["picture"] });
-  assert.deepEqual(states({ hasPicture: true }), { enabled: ["picture", "clip"], primary: ["clip"] });
+  assert.deepEqual(states({ hasPictureWorkflow: false, hasVideoWorkflow: false }), { enabled: ["free"], primary: [] });
+  assert.deepEqual(states({}), { enabled: ["picture", "free"], primary: ["picture"] });
+  assert.deepEqual(states({ freeing: true }), { enabled: ["picture"], primary: ["picture"] });
+  assert.deepEqual(states({ hasPicture: true }), { enabled: ["picture", "clip", "free"], primary: ["clip"] });
   assert.deepEqual(states({ hasPicture: true, takes: [{ clip: 1 }] }),
-    { enabled: ["picture", "again", "next"], primary: ["next"] });
+    { enabled: ["picture", "again", "next", "free"], primary: ["next"] });
   assert.deepEqual(states({ hasPicture: true, takes: [{ clip: 1 }, { clip: 2 }] }),
-    { enabled: ["picture", "again", "next"], primary: [] });
-  assert.deepEqual(states({ takes: [{ clip: 1 }] }), { enabled: ["picture"], primary: ["picture"] });
+    { enabled: ["picture", "again", "next", "free"], primary: [] });
+  assert.deepEqual(states({ takes: [{ clip: 1 }] }), { enabled: ["picture", "free"], primary: ["picture"] });
   assert.deepEqual(states({ hasPicture: true, running: true }), { enabled: ["stop"], primary: [] });
 });
 
@@ -136,14 +137,17 @@ const reply = (body, status = 200) => ({ ok: status < 400, status, json: async (
 
 function fakeComfy() {
   const listeners = new Map();
+  const set = (name) => listeners.get(name) || listeners.set(name, new Set()).get(name);
   const comfy = {
+    free: async () => reply({ state: "done", vram_freed: 0, ram_freed: 0 }),
     calls: [], takes: [], history: {}, queue: { queue_running: [], queue_pending: [] }, interrupted: [],
-    addEventListener: (name, fn) => listeners.set(name, fn),
-    removeEventListener: (name) => listeners.delete(name),
-    emit: (name, detail) => listeners.get(name)?.({ detail }),
+    addEventListener: (name, fn) => set(name).add(fn),
+    removeEventListener: (name, fn) => set(name).delete(fn),
+    emit: (name, detail) => set(name).forEach((fn) => fn({ detail })),
     listeners,
     async fetchApi(path, options = {}) {
       comfy.calls.push([path, options]);
+      if (path === "/wtn/story/free") return comfy.free();
       if (path === "/wtn/story/takes") return reply({ takes: comfy.takes });
       if (path === "/wtn/story/fill") return reply({ prompt: { 1: {} }, notes: ["ok"] });
       if (path === "/wtn/story/picture") return reply({ name: "storystudio-test-1.png" });
@@ -187,7 +191,8 @@ test("a picture run ignores other prompts and ends on its own success", async ()
   const post = comfy.calls.find(([p]) => p === "/wtn/story/fill")[1];
   assert.equal(post.headers["X-Story-Studio"], "1");
   studio.destroy();
-  assert.equal(comfy.listeners.size, 0);
+  // Only the page-wide last-run listener stays.
+  assert.equal([...comfy.listeners.values()].reduce((n, set) => n + set.size, 0), 1);
 });
 
 test("a missed event is found in the history", async () => {
@@ -284,6 +289,110 @@ test("a failed choice cannot be run, but a failure at run time can be retried", 
   assert.equal(studio.hasWorkflow("picture"), true);
   assert.equal(studio.workflowLabel("picture"), "a.json");
   assert.equal(studio.buttons().picture.enabled, true);
+  studio.destroy();
+});
+
+const DONE = { p: { status: { status_str: "success" }, outputs: {} } };
+
+/** A studio with two saved workflows whose runs finish by themselves. */
+async function makeRunner(comfy) {
+  let next = 0;
+  comfy.getUserData = async () => ({ status: 200, json: async () => ({ 1: { class_type: "A", inputs: {} } }) });
+  comfy.queuePrompt = async () => ({ prompt_id: `q${++next}` });
+  const studio = await makeStudio(comfy, { story_picture: { name: "a.png", filename: "a.png", subfolder: "" } });
+  await studio.chooseSaved("picture", "p.json");
+  await studio.chooseSaved("video", "v.json");
+  return studio;
+}
+
+async function runOnce(comfy, studio, make) {
+  const before = comfy.calls.filter(([p]) => p === "/wtn/story/free").length;
+  await make();
+  if (studio.run) {
+    comfy.emit("execution_start", { prompt_id: studio.run.promptId });
+    comfy.emit("execution_interrupted", { prompt_id: studio.run.promptId });
+  }
+  return comfy.calls.filter(([p]) => p === "/wtn/story/free").length - before;
+}
+
+test("memory is freed only when another workflow ran last", async () => {
+  const comfy = fakeComfy();
+  const studio = await makeRunner(comfy);
+  assert.equal(await runOnce(comfy, studio, () => studio.makePicture()), 1);
+  assert.equal(await runOnce(comfy, studio, () => studio.makeClip(1)), 1);
+  assert.equal(await runOnce(comfy, studio, () => studio.makeClip(1)), 0);
+  comfy.emit("execution_start", { prompt_id: "from-the-canvas" });
+  assert.equal(await runOnce(comfy, studio, () => studio.makeClip(1)), 1);
+  studio.destroy();
+});
+
+test("our own early start event does not count as another run", async () => {
+  const comfy = fakeComfy();
+  const studio = await makeRunner(comfy);
+  let id = 0;
+  comfy.queuePrompt = async () => {
+    id += 1;
+    comfy.emit("execution_start", { prompt_id: `e${id}` });
+    return { prompt_id: `e${id}` };
+  };
+  assert.equal(await runOnce(comfy, studio, () => studio.makeClip(1)), 1);
+  assert.equal(await runOnce(comfy, studio, () => studio.makeClip(1)), 0);
+  comfy.queuePrompt = async () => {
+    comfy.emit("execution_start", { prompt_id: "someone-else" });
+    return { prompt_id: "mine" };
+  };
+  await runOnce(comfy, studio, () => studio.makeClip(1));
+  assert.equal(studio.tracker.key, null);
+  studio.destroy();
+});
+
+test("a run still starts when freeing fails or times out", async () => {
+  for (const free of [async () => reply({ error: "broken" }, 400), async () => reply({ state: "timeout" })]) {
+    const comfy = fakeComfy();
+    const studio = await makeRunner(comfy);
+    comfy.free = free;
+    await studio.makePicture();
+    assert.ok(studio.run.promptId);
+    assert.match(studio.lines.join("\n"), /Could not free memory: broken|timed out/);
+    studio.destroy();
+  }
+});
+
+test("stop during freeing cancels the run", async () => {
+  const comfy = fakeComfy();
+  const studio = await makeRunner(comfy);
+  let release;
+  comfy.free = () => new Promise((r) => { release = r; });
+  let queuedCount = 0;
+  comfy.queuePrompt = async () => ({ prompt_id: `s${++queuedCount}` });
+  const running = studio.makePicture();
+  await until(() => release);
+  assert.equal(studio.status, "Freeing memory...");
+  await studio.stop();
+  release(reply({ state: "done", vram_freed: 0, ram_freed: 0 }));
+  await running;
+  assert.equal(queuedCount, 0);
+  assert.equal(studio.run, null);
+  assert.equal(studio.status, "Stopped.");
+  studio.destroy();
+});
+
+test("the Free memory button and its texts", async () => {
+  const GB = 1024 ** 3;
+  assert.equal(freeText({ state: "done", vram_freed: 13.2 * GB, ram_freed: 9.8 * GB }),
+    "Freed 13.2 GB of GPU memory and 9.8 GB of RAM.");
+  assert.equal(freeText({ state: "done", vram_freed: 1000, ram_freed: 0 }), "Memory was already free.");
+  assert.equal(freeText({ state: "after_run" }), "Memory will be freed when the current run ends.");
+  const comfy = fakeComfy();
+  const studio = await makeRunner(comfy);
+  studio.tracker.key = "something";
+  const freeing = studio.freeMemory();
+  assert.equal(studio.buttons().free.enabled, false);
+  await freeing;
+  assert.equal(studio.status, "Memory was already free.");
+  assert.equal(studio.tracker.key, null);
+  assert.equal(studio.buttons().free.enabled, true);
+  assert.equal(comfy.calls.at(-1)[1].body, "{}");
   studio.destroy();
 });
 

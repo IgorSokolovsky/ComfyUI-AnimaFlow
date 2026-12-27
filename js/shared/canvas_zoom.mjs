@@ -291,3 +291,26 @@ export function installCanvasZoomPassthrough(root, getCanvasEl, options) {
   root.addEventListener("wheel", onWheel, { passive: false });
   return () => root.removeEventListener("wheel", onWheel);
 }
+
+/**
+ * Keeps the wheel for the scroll areas inside `root`. Newer ComfyUI frontends forward the wheel
+ * to the canvas in a capture listener, so this one has to sit on the window to run first.
+ */
+export function keepWheelInScrollRegions(root, { win, now = () => Date.now(), lockMs = WHEEL_LOCK_MS } = {}) {
+  const target = win || (typeof window !== "undefined" ? window : null);
+  if (!root || !target) return () => {};
+  let keptAt = -Infinity;
+  const onWheel = (e) => {
+    if (isVueNodes() || e.ctrlKey || e.metaKey || !root.contains(e.target)) return;
+    if (scrollRegionWantsWheel(e.target, root, e.deltaX, e.deltaY)) {
+      keptAt = now();
+      e.stopPropagation();
+    } else if (now() - keptAt < lockMs) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+  };
+  const options = { capture: true, passive: false };
+  target.addEventListener("wheel", onWheel, options);
+  return () => target.removeEventListener("wheel", onWheel, options);
+}

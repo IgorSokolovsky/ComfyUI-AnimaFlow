@@ -5,7 +5,9 @@ import { api } from "/scripts/api.js";
 import { injectTheme } from "../shared/theme.mjs";
 import { applyNodeChrome } from "../shared/node_chrome.mjs";
 import { isGraphLoading } from "../shared/graph_loading.mjs";
-import { installCanvasZoomPassthrough } from "../shared/canvas_zoom.mjs";
+import { installCanvasZoomPassthrough, keepWheelInScrollRegions } from "../shared/canvas_zoom.mjs";
+import { openSearchMenu } from "../shared/search_menu.mjs";
+import { closeOverlayIfOwnedBy } from "../shared/overlay.mjs";
 import { copyToClipboard } from "../shared/clipboard.mjs";
 import { isSizeLike } from "../shared/size.mjs";
 import { NODE_CLASS, Studio, captureCanvas, progressText } from "./run.mjs";
@@ -16,7 +18,7 @@ const DEFAULT_W = 520;
 const DEFAULT_H = 720;
 
 const CSS = `
-.wtn-story { display: flex; flex-direction: column; height: 100%; box-sizing: border-box; overflow: hidden;
+.wtn-story { color-scheme: dark; display: flex; flex-direction: column; height: 100%; box-sizing: border-box; overflow: hidden;
   color: var(--wtn-ink, #e7ecf3); font: 13px/1.4 var(--wtn-font-ui, sans-serif);
   background: var(--wtn-surface, #151a21); border: 1px solid var(--wtn-line, #28303b); border-radius: 8px; }
 .wtn-story * { box-sizing: border-box; }
@@ -25,9 +27,6 @@ const CSS = `
 .wtn-story-row { display: flex; align-items: center; gap: 8px; }
 .wtn-story-row .wtn-label { flex: 0 0 120px; }
 .wtn-story-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wtn-story-list { max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 6px;
-  border: 1px solid var(--wtn-line, #28303b); border-radius: 7px; background: var(--wtn-console, #0a0d12); }
-.wtn-story-list button { text-align: left; flex: 0 0 auto; }
 .wtn-story-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 .wtn-story .wtn-btn:disabled { opacity: .4; cursor: default; }
 .wtn-story-bar { height: 4px; background: var(--wtn-console, #0a0d12); border-radius: 2px; overflow: hidden; }
@@ -76,8 +75,6 @@ function buildBody(getStudio) {
   fileInput.type = "file";
   fileInput.accept = ".json,application/json";
   fileInput.hidden = true;
-  const list = el("div", "wtn-story-list");
-  list.hidden = true;
   let fileSlot = null;
   fileInput.addEventListener("change", () => {
     const file = fileInput.files?.[0];
@@ -85,37 +82,32 @@ function buildBody(getStudio) {
     fileInput.value = "";
   });
 
-  let listSlot = null;
-  async function openList(slot) {
+  let menuKey = null;
+  const closeMenu = () => {
+    if (menuKey) closeOverlayIfOwnedBy(menuKey);
+    menuKey = null;
+  };
+  function openMenu(slot, anchorEl) {
     const studio = getStudio();
     if (!studio) return;
-    if (!list.hidden && listSlot === slot) {
-      list.hidden = true;
-      return;
-    }
-    listSlot = slot;
-    list.hidden = false;
-    list.replaceChildren(el("div", null, "Loading..."));
-    let paths = [];
-    let problem = "";
-    try {
-      paths = await studio.listSaved();
-    } catch {
-      problem = "The saved workflows could not be listed.";
-    }
-    if (listSlot !== slot) return;
-    const fromFile = button("From a file...", () => {
-      list.hidden = true;
-      fileSlot = slot;
-      fileInput.click();
+    const key = `story-menu:${studio.node.id}:${slot}`;
+    const ref = studio.ref(slot);
+    openSearchMenu({
+      ctx: { doc: document, getCanvasEl: () => app.canvas?.canvas },
+      anchorEl,
+      ownerKey: key,
+      items: studio.listSaved().then((paths) => paths.map(menuItem)),
+      currentId: ref?.source === "saved" ? ref.path : null,
+      extra: [{
+        label: "From a file...",
+        onPick: () => {
+          fileSlot = slot;
+          fileInput.click();
+        },
+      }],
+      onPick: (path) => getStudio()?.chooseSaved(slot, path),
     });
-    const items = paths.map((path) =>
-      button(path, () => {
-        list.hidden = true;
-        getStudio()?.chooseSaved(slot, path);
-      }),
-    );
-    list.replaceChildren(fromFile, ...(problem ? [el("div", null, problem)] : []), ...items);
+    menuKey = key;
   }
 
   const names = {};
@@ -123,12 +115,12 @@ function buildBody(getStudio) {
   for (const [slot, label] of [["picture", "Picture workflow"], ["video", "Video workflow"]]) {
     const row = el("div", "wtn-story-row");
     names[slot] = el("span", "wtn-story-name");
-    const choose = button("Choose", () => openList(slot));
+    const choose = button("Choose", () => openMenu(slot, choose));
     chooseButtons.push(choose);
     row.append(el("span", "wtn-label", label), names[slot], choose);
     body.appendChild(row);
   }
-  body.append(list, fileInput);
+  body.append(fileInput);
 
   const actions = el("div", "wtn-story-buttons");
   const buttons = {
@@ -137,6 +129,7 @@ function buildBody(getStudio) {
     again: button("Make the clip again", () => getStudio()?.makeClip(1)),
     next: button("Make the next clip", () => getStudio()?.makeClip(2)),
     stop: button("Stop", () => getStudio()?.stop()),
+    free: button("Free memory", () => getStudio()?.freeMemory()),
   };
   actions.append(...Object.values(buttons));
 
@@ -169,7 +162,7 @@ function buildBody(getStudio) {
       names[slot].title = names[slot].textContent;
     }
     for (const choose of chooseButtons) choose.disabled = !!studio.run;
-    if (studio.run) list.hidden = true;
+    if (studio.run) closeMenu();
     for (const [name, state] of Object.entries(studio.buttons())) {
       buttons[name].disabled = !state.enabled;
       buttons[name].classList.toggle("wtn-btn--primary", state.primary);
@@ -206,7 +199,12 @@ function buildBody(getStudio) {
     }
     log.textContent = studio.lines.join("\n");
   }
-  return { root, paint };
+  return { root, paint, closeMenu };
+}
+
+function menuItem(path) {
+  const slash = path.lastIndexOf("/");
+  return { id: path, label: path.slice(slash + 1).replace(/\.json$/i, ""), group: path.slice(0, Math.max(0, slash)) };
 }
 
 function clampWidth(size) {
@@ -227,6 +225,11 @@ export function mount(node) {
   widget.serialize = false;
   widget.computeLayoutSize = () => ({ minHeight: MIN_H, minWidth: 1 });
   installCanvasZoomPassthrough(view.root, () => app.canvas?.canvas);
+  const releaseWheel = keepWheelInScrollRegions(view.root);
+  node._storyCleanup = () => {
+    releaseWheel();
+    view.closeMenu();
+  };
 
   const computeSize = node.computeSize;
   node.computeSize = function (...args) {
@@ -270,6 +273,8 @@ export function restore(node) {
 }
 
 export function destroy(node) {
+  node._storyCleanup?.();
+  node._storyCleanup = null;
   node._storyStudio?.destroy();
   node._storyStudio = null;
 }

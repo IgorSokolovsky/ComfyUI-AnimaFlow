@@ -98,7 +98,51 @@ export async function convertUi(data, { app, LiteGraph }) {
   }
 }
 
-export function buttonStates({ hasPictureWorkflow, hasVideoWorkflow, hasPicture, takes, running }) {
+const SMALL_BYTES = 100 * 1024 * 1024;
+const gb = (bytes) => `${((bytes || 0) / 1024 ** 3).toFixed(1)} GB`;
+
+export function freeText(result) {
+  if (result?.state === "after_run") return "Memory will be freed when the current run ends.";
+  if (result?.state !== "done") return "Freeing memory timed out.";
+  if (result.vram_freed < SMALL_BYTES && result.ram_freed < SMALL_BYTES) return "Memory was already free.";
+  return `Freed ${gb(result.vram_freed)} of GPU memory and ${gb(result.ram_freed)} of RAM.`;
+}
+
+const trackers = new WeakMap();
+
+/**
+ * What ran last in ComfyUI, shared by all Story nodes on the page. A null key means unknown.
+ */
+export function lastRun(api) {
+  let tracker = trackers.get(api);
+  if (tracker) return tracker;
+  tracker = { key: null, ours: new Set(), pending: 0, early: [] };
+  const judge = (id) => {
+    if (!tracker.ours.has(id)) tracker.key = null;
+  };
+  // An event can arrive before queuePrompt has returned our id, so it is judged afterwards.
+  tracker.queue = async (key, send) => {
+    tracker.pending += 1;
+    try {
+      const queued = await send();
+      tracker.ours.add(queued.prompt_id);
+      tracker.key = key;
+      return queued;
+    } finally {
+      tracker.pending -= 1;
+      if (!tracker.pending) tracker.early.splice(0).forEach(judge);
+    }
+  };
+  api.addEventListener("execution_start", (event) => {
+    const id = event.detail?.prompt_id;
+    if (tracker.pending) tracker.early.push(id);
+    else judge(id);
+  });
+  trackers.set(api, tracker);
+  return tracker;
+}
+
+export function buttonStates({ hasPictureWorkflow, hasVideoWorkflow, hasPicture, takes, running, freeing }) {
   const clip1 = takes.some((t) => t.clip === 1);
   const clip2 = takes.some((t) => t.clip === 2);
   const video = hasVideoWorkflow && hasPicture;
@@ -110,6 +154,7 @@ export function buttonStates({ hasPictureWorkflow, hasVideoWorkflow, hasPicture,
     again: state("again", video && clip1),
     next: state("next", video && clip1),
     stop: { enabled: !!running, primary: false },
+    free: { enabled: !running && !freeing, primary: false },
   };
 }
 
@@ -184,6 +229,8 @@ export class Studio {
     this.lines = [];
     this.files = {};
     this.failed = {};
+    this.freeing = false;
+    this.tracker = lastRun(this.deps.api);
     this.destroyed = false;
     this.listeners = EVENTS.map((name) => {
       const fn = (event) => this.handleEvent(name, event.detail);
@@ -382,7 +429,40 @@ export class Studio {
       hasPicture: !!this.picture,
       takes: this.takes,
       running: !!this.run,
+      freeing: this.freeing,
     });
+  }
+
+  runKey(slot) {
+    const ref = this.ref(slot);
+    return ref ? `${ref.source}:${ref.path || ref.name}:${ref.at}` : null;
+  }
+
+  /** Frees ComfyUI's memory and returns the line that says what happened. */
+  async release() {
+    this.tracker.key = null;
+    try {
+      const line = freeText(await this.post("free", {}));
+      this.log(line);
+      return line;
+    } catch (error) {
+      const line = `Could not free memory: ${short(error.message)}`;
+      this.log(line);
+      return line;
+    }
+  }
+
+  async freeMemory() {
+    if (this.run || this.freeing) return;
+    this.freeing = true;
+    this.error = "";
+    this.status = "Freeing memory...";
+    this.changed();
+    const line = await this.release();
+    this.freeing = false;
+    // A run started meanwhile owns the status line.
+    if (!this.run) this.status = line;
+    this.changed();
   }
 
   makePicture() {
@@ -406,7 +486,9 @@ export class Studio {
     this.changed();
     try {
       const project = this.project();
-      const graph = await this.resolve(kind === "picture" ? "picture" : "video");
+      const slot = kind === "picture" ? "picture" : "video";
+      const key = this.runKey(slot);
+      const graph = await this.resolve(slot);
       if (!this.alive(run)) return;
       const seed = randomSeed();
       const body = { kind, prompt: graph.output, seed };
@@ -414,15 +496,24 @@ export class Studio {
       const filled = await this.post("fill", body);
       if (!this.alive(run)) return;
       this.log(`${kind === "clip" ? `Clip ${segment}` : "Picture"}: ${graph.how}, seed ${seed}. ${filled.notes.join(" ")}`);
+      // The same workflow again keeps its models loaded.
+      if (!run.cancel && this.tracker.key !== key) {
+        this.status = "Freeing memory...";
+        this.changed();
+        await this.release();
+        if (!this.alive(run)) return;
+      }
       if (run.cancel) return this.finish(run, "Stopped.");
       this.status = "Sending to ComfyUI...";
       this.changed();
       let queued;
       try {
-        queued = await this.deps.api.queuePrompt(0, {
-          output: filled.prompt,
-          workflow: graph.workflow || { nodes: [], links: [] },
-        });
+        queued = await this.tracker.queue(key, () =>
+          this.deps.api.queuePrompt(0, {
+            output: filled.prompt,
+            workflow: graph.workflow || { nodes: [], links: [] },
+          }),
+        );
       } catch (error) {
         throw new StudioError(queueErrorText(error));
       }
@@ -448,8 +539,10 @@ export class Studio {
     }
     if (!isOwnEvent(detail, run.promptId) || run.settling) return;
     if (name === "execution_start") {
+      run.ran = true;
       this.status = "Running...";
     } else if (name === "progress") {
+      run.ran = true;
       run.progress = { value: detail.value, max: detail.max };
       this.status = "Running...";
     } else if (name === "execution_success") {
@@ -527,6 +620,8 @@ export class Studio {
   finish(run, status, error = "") {
     if (!this.alive(run)) return;
     this.run = null;
+    // A run that may never have started loaded nothing, so what is loaded is unknown.
+    if (run.promptId && !run.ran && status !== "Done.") this.tracker.key = null;
     const seconds = Math.round((Date.now() - run.started) / 1000);
     if (error) this.fail(error);
     else this.status = status;
