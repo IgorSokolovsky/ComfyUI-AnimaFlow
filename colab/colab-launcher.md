@@ -719,6 +719,7 @@ def masked_config_json(cfg):
 # nowhere else -- not the config, a widget or a log.
 PINGGY_SECRET = "PINGGY_TOKEN"
 TUNNEL_SECRET = "COMFY_PASSWORD"
+OPENROUTER_SECRET = "OPENROUTER_API_KEY"   # for the Story Studio node
 _SECRET_CACHE = {}       # secret name -> (value, status, fix)
 
 def read_secret(name):
@@ -756,7 +757,8 @@ def load_secrets(want_password):
     """Forget everything, then read again -- so a secret that was removed, or had
     its access revoked, doesn't survive a re-run of the panel cell."""
     _SECRET_CACHE.clear()
-    results = {PINGGY_SECRET: _token_secret()}
+    results = {PINGGY_SECRET: _token_secret(), OPENROUTER_SECRET: read_secret(OPENROUTER_SECRET)}
+    _SECRET_CACHE[OPENROUTER_SECRET] = results[OPENROUTER_SECRET]
     if want_password:
         results[TUNNEL_SECRET] = result = read_secret(TUNNEL_SECRET)
         if result[1] == "ok":
@@ -780,6 +782,17 @@ def pinggy_token_for_tunnel(saved, log):
     if problem and not token:
         log("⚠ this will be a free tunnel: a random URL that expires after about 60 minutes.")
     return token
+
+def openrouter_env(log):
+    """{name: key} for ComfyUI's environment, or {} without the secret. Never on the
+    command line, where other processes could see it. Logs the source only."""
+    value, status, fix = _SECRET_CACHE.get(OPENROUTER_SECRET, (None, "missing", None))
+    if status == "ok":
+        log(f"   · OpenRouter key: from the {OPENROUTER_SECRET} secret (Story Studio)")
+        return {OPENROUTER_SECRET: value.strip()}
+    if status not in ("missing", "unavailable"):
+        log(f"⚠ couldn't use the {OPENROUTER_SECRET} secret: {fix}")
+    return {}
 
 def _files_holding_a_token(tokens):
     """Copies beside the config (.damaged-*, …) that still contain a token."""
@@ -2034,7 +2047,7 @@ def _launch(stage, token, log, set_status, set_url, frontend, ngx_unsigned, auth
     # with three exits (ready / exited early / 30-min timeout), and each one wants
     # its own label. A context manager would collapse them into one number.
     _boot_t0 = time.monotonic()
-    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", **openrouter_env(log))
     if ngx_unsigned:
         # NVIDIA's NGX core verifies a signature embedded in each feature snippet
         # before loading it. The snippets inside the nvidia-vfx wheel fail that check
@@ -2758,6 +2771,9 @@ def _show_token_note():
     notes = list(_token_notes)
     if _token_status not in ("ok", "missing"):
         notes.append(f"{PINGGY_SECRET}: {_token_fix}.")
+    _, key_status, key_fix = _secrets[OPENROUTER_SECRET]
+    if key_status not in ("ok", "missing", "unavailable"):
+        notes.append(f"{OPENROUTER_SECRET}: {key_fix}.")
     if cfg["tunnel"].get("pinggy_token") and _token_status != "ok":
         notes.append(
             f"Your saved pinggy token still works, but move it to Colab Secrets: open 🔑 Secrets "

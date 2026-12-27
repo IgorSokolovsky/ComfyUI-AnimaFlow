@@ -122,7 +122,7 @@ class Secrets:
         self.values["COMFY_PASSWORD"] = new
 
     def get(self, name):
-        assert name in ("COMFY_PASSWORD", "PINGGY_TOKEN"), name
+        assert name in ("COMFY_PASSWORD", "PINGGY_TOKEN", "OPENROUTER_API_KEY"), name
         assert threading.current_thread() is threading.main_thread()
         self.calls.append(name)
         value = self.values.get(name)
@@ -1441,18 +1441,57 @@ def the_panel_renders_outside_colab():
 def secrets_are_read_by_the_panel_cell_not_by_the_button():
     for secrets in ({"PINGGY_TOKEN": SECRET, "COMFY_PASSWORD": "pw-one-111"}, {"COMFY_PASSWORD": "pw-one-111"}):
         e = Env(cells=3, secrets=secrets, config={"settings": {"require_password": True}})
-        assert sorted(e.secrets.calls) == ["COMFY_PASSWORD", "PINGGY_TOKEN"]
+        assert sorted(e.secrets.calls) == ["COMFY_PASSWORD", "OPENROUTER_API_KEY", "PINGGY_TOKEN"]
         e.secrets.calls.clear()
         clicked_token(e)
         assert not e.secrets.calls, e.secrets.calls
         assert e.pinggy.calls[-1]["basicauth"] == {"comfy": "pw-one-111"}
     e = Env(cells=3)                              # box off: the password isn't read
-    assert e.secrets.calls == ["PINGGY_TOKEN"]
+    assert e.secrets.calls == ["PINGGY_TOKEN", "OPENROUTER_API_KEY"]
     e.secrets.value = "pw-late-222"               # ticked later: read at first connect
     e["pw_on"].value = True
     clicked_token(e)
     e["reconnect_btn"].click()
     assert e.secrets.calls.count("COMFY_PASSWORD") == 1
+
+
+OR_KEY = "sk-or-v1-TESTONLY0123456789"
+
+
+def launched_env(e):
+    """(argv, environment) ComfyUI is started with."""
+    e.install_comfy()
+    e.fake_boot()
+    seen = {}
+    popen = e["subprocess"].Popen
+    e["subprocess"].Popen = lambda argv, **kw: seen.update(kw, argv=argv) or popen(argv, **kw)
+    e["launch_btn"].click()
+    e["launch_log"].flush()
+    return seen["argv"], seen["env"]
+
+
+@test
+def the_openrouter_key_reaches_comfyui_and_nothing_else():
+    e = Env(cells=3, secrets={"OPENROUTER_API_KEY": OR_KEY + "\n"})
+    e.secrets.calls.clear()
+    argv, env = launched_env(e)
+    assert env["OPENROUTER_API_KEY"] == OR_KEY
+    assert not any(OR_KEY in part for part in argv) and "OPENROUTER_API_KEY" not in e.secrets.calls
+    shown = widget_text(e) + e["launch_log"].w.value + json.dumps(e["cfg"])
+    assert OR_KEY not in shown and "from the OPENROUTER_API_KEY secret" in e["launch_log"].w.value
+    for path in e.root.rglob("*"):
+        assert not path.is_file() or OR_KEY.encode() not in path.read_bytes(), path
+    assert OR_KEY not in e["redact"](f"x {OR_KEY} y")
+
+
+@test
+def without_the_openrouter_secret_comfyui_still_starts():
+    for value, warns in [(None, False), ("", True), (NotebookAccessError(OR_KEY), True)]:
+        e = Env(cells=3, secrets={} if value is None else {"OPENROUTER_API_KEY": value})
+        _, env = launched_env(e)
+        assert env.get("OPENROUTER_API_KEY") == os.environ.get("OPENROUTER_API_KEY")
+        assert ("OPENROUTER_API_KEY" in e["token_note"].value) is warns, value
+        assert OR_KEY not in e["token_note"].value + e["launch_log"].w.value
 
 
 def rerun_panel(e):
