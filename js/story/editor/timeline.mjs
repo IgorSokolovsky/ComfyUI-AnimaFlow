@@ -1,6 +1,6 @@
 // The timeline: scenes, clips and speech in order, with the playhead.
 import { $, button, el, iconButton } from "./dom.mjs";
-import { byId, hasPrompt, hue, pictureUrl, setLength, shots, total, uses, voiceColour } from "./film.mjs";
+import { byId, finishOf, hasPrompt, hue, pictureUrl, setLength, shots, total, uses, voiceColour } from "./film.mjs";
 import { S, clips, edit, filmUrl, onDraw, select } from "./store.mjs";
 import { landed, seek } from "./player.mjs";
 import { keyOf, stateOf } from "./make.mjs";
@@ -150,13 +150,14 @@ function paint() {
   let extra = total(all);
   for (const block of scenes) if (!block.written) { block.start = extra; extra += WAITING; }
   head = el("div", { className: "head" });
+  const tune = finishOf(S.film).track || S.film.music;
   reel = el("div", { className: "reel" }, el("div", { className: "track", style: { width: px(extra) } },
     el("div", { className: "lane scenes", on: { pointerdown: scrub } }, scenes.map((block) =>
       el("div", { className: "scene", textContent: block.name, title: block.name, style: { left: px(block.start), width: "calc(" + px(block.width) + " - 2px)" } }))),
     el("div", { className: "lane pictures" }, all.map(clipBlock), all.filter(({ clip }) => clip.id === S.clip && !S.item && !S.readOnly && !S.playing).map(trimHandle), scenes.filter((block) => !block.written).map((block) =>
       el("div", { className: "clip unwritten", textContent: "Not written yet", style: { left: px(block.start), width: "calc(" + px(block.width) + " - 2px)" } }))),
     el("div", { className: "lane speech" }, all.map(speechBlock)),
-    el("div", { className: "lane music" }, S.film.music ? el("div", { className: "tune", textContent: S.film.music, title: S.film.music, style: { width: px(total(all)) } }) : null), head));
+    el("div", { className: "lane music" }, tune ? el("div", { className: "tune", textContent: tune, title: tune, style: { width: px(total(all)) } }) : null), head));
   box.replaceChildren(
     el("div", { className: "timebar" }, el("div", { className: "legend soft small" }, [["plan", "Sketch"], ["written", "Prompt written"], ["made", "Made"], ["approved", "Approved"], ["warned", "Has a warning"]].map(([name, text]) => el("span", {}, el("i", { className: name }), text))),
       el("span", { className: "soft small", textContent: summary(all) }),

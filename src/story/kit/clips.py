@@ -6,6 +6,7 @@ from ..fill import fill_video, video_size
 from . import make
 from .errors import AppError
 from .film import clean_film
+from .finish import for_video
 from .library import is_minor
 from .takes import continuable, easy_folder, generations, prompt_mark, stamp, video_path
 from .video.clips import MAX_REFERENCES, basis, find_clip, references
@@ -155,6 +156,44 @@ def _check_people(context, folder, film, refs):
             make.check_reference(context, path, row, film, message)
 
 
+def _children_in_props(context, film, refs, paths):
+    """A child in the photo of a place or an object (a family photo) counts as someone under 18 being shown."""
+    return [{"name": row["name"], "age": "under 18"} for path, (kind, row) in zip(paths, refs)
+            if path and kind != "person" and make.shows_minor(context, path, row, film)]
+
+
+def copy_prompt(context, film_id, film_data, text, clip_id):
+    """The Copy button for a clip's prompt, as strict about its pictures as making the clip."""
+    folder = _film_folder(context, film_id)
+    film = clean_film(film_data)
+    scene, index = find_clip(film, clip_id)
+    refs = references(film, scene, scene["clips"][index])
+    paths = []
+    for _, row in refs:
+        try:
+            paths.append(context.pictures.path(folder, row["sheet"] or row["picture"]))
+        except AppError:
+            paths.append(None)  # no picture yet, so there is nothing to judge
+    checked = context.assistant.copy(film_data, text, clip_id=clip_id,
+                                     also_shown=_children_in_props(context, film, refs, paths))
+    if "blocked" not in checked:
+        _check_people(context, folder, film, refs)
+    return checked
+
+
+def joining(context, film_id, body):
+    _film_folder(context, film_id)
+    output = _output(context)
+    takes = context.takes.collect(output, film_id)
+    return context.films.start(context, film_id, body, output, context.takes.folder(output, film_id), takes)
+
+
+def finished(context, film_id):
+    _film_folder(context, film_id)
+    folder = context.takes.folder(_output(context), film_id) / "film"
+    return {"files": context.films.listing(folder, "story_studio/%s/film" % film_id)}
+
+
 def make_clip(context, film_id, body):
     folder = _film_folder(context, film_id)
     film_data, clip_id, seed = body.get("film"), body.get("clip"), body.get("seed")
@@ -194,11 +233,9 @@ def make_clip(context, film_id, body):
     lane = (parent["lane"] if parent else []) + [own]
     remove = _room(film, takes, output, project, segment)
 
-    # Rule 1, the same gate as for a copied video prompt. Nothing is filled or copied before it. A child
-    # in the photo of a place or an object (a family photo) counts as someone under 18 being shown.
-    in_props = [{"name": row["name"], "age": "under 18"} for path, (kind, row) in zip(paths, refs)
-                if kind != "person" and make.shows_minor(context, path, row, film)]
-    checked = context.assistant.copy(film_data, clip["prompt"]["text"], clip_id=clip["id"], also_shown=in_props)
+    # Rule 1, the same gate as for a copied video prompt. Nothing is filled or copied before it.
+    checked = context.assistant.copy(film_data, clip["prompt"]["text"], clip_id=clip["id"],
+                                     also_shown=_children_in_props(context, film, refs, paths))
     if "blocked" in checked:
         return checked
     _check_people(context, folder, film, refs)
@@ -210,7 +247,7 @@ def make_clip(context, film_id, body):
     run = context.takes.add_pending(output, film_id, {
         "clip": clip["id"], "seconds": clip["seconds"], "frames": own, "lane": lane, "project": project,
         "index": segment, "seed": seed, "size": size, "parent": parent["id"] if parent else "",
-        "prompt_basis": basis(film, scene, index), "prompt_mark": prompt_mark(clip["prompt"]["text"])})
+        "prompt_basis": basis(for_video(film), scene, index), "prompt_mark": prompt_mark(clip["prompt"]["text"])})
     activate = None
     if parent:
         activate = {"project_name": project, "segment_index": parent["index"], "file_path": parent["video"]}

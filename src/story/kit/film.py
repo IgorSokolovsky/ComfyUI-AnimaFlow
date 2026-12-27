@@ -3,6 +3,7 @@ import re
 import secrets
 
 from .errors import AppError
+from .finish import clean_finish
 
 SCHEMA_VERSION = 4  # 2 had no pictures, 3 no shots, objects or prompts in a clip
 TYPES = ("short_drama", "music_video", "anime")
@@ -207,7 +208,8 @@ def clean_film(raw):
             "minutes": number(raw.get("minutes"), 1, MAX_MINUTES, "The length", 4),
             "cast_size": number(raw.get("cast_size"), 0, MAX_CAST, "The number of characters", 4),
             "synopsis": text(raw.get("synopsis"), "The synopsis", 20000),
-            "music": text(raw.get("music"), "The music", 2000)}
+            "music": text(raw.get("music"), "The music", 2000),
+            "finish": clean_finish(raw.get("finish"))}
     film["characters"] = []
     for row in rows(raw, "characters"):
         source = text(row.get("source"), "A character's source", 32)

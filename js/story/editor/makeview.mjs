@@ -1,6 +1,7 @@
 // The progress line and bar of a job, and keeping them up to date without redrawing the page.
 import { button, el } from "./dom.mjs";
 import { dialogs, host } from "./host.mjs";
+import { J } from "./join.mjs";
 import { M, stateOf, statusLine, stopAll } from "./make.mjs";
 
 const share = ({ value, max }) => max > 0 ? Math.min(100, 100 * value / max) + "%" : "0%";
@@ -31,3 +32,10 @@ function update() {
 }
 
 M.tick = update;
+
+J.tick = () => {
+  const text = host.root?.querySelector("[data-join-text]");
+  const fill = host.root?.querySelector("[data-join-bar]");
+  if (text) text.textContent = J.text;
+  if (fill) fill.firstChild.style.width = Math.round(100 * (J.done || 0)) + "%";
+};

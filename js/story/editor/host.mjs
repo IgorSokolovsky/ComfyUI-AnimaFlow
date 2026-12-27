@@ -1,6 +1,8 @@
 // What the editor's modules share about their place in ComfyUI's page.
 export const host = { root: null, full: false, epoch: 0 };
 export const dialogs = new Set();
+export const hushers = new Set(); // each one stops a player
+export const hush = () => { for (const stop of hushers) stop(); };
 
 const installed = [];
 

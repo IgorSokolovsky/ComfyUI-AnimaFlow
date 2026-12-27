@@ -4,7 +4,7 @@ import { CAMERAS, FRAMINGS, byId, clipAt, clock, hue, pictureUrl, shotAt, total,
 import { S, clips, draw, filmUrl, onDraw, select, selected } from "./store.mjs";
 import { follow } from "./timeline.mjs";
 import { markLine } from "./script.mjs";
-import { host } from "./host.mjs";
+import { host, hushers } from "./host.mjs";
 import { keyOf, stateOf } from "./make.mjs";
 import { clipSpec, shownTake, videoUrl } from "./takes.mjs";
 import { createVideos } from "./video.mjs";
@@ -193,7 +193,7 @@ export function initPlayer() {
   mode = view();
   making = "";
   videos = createVideos();
-  host.hush = videos.hush;
+  hushers.add(videos.hush);
   $("videos").append(...videos.elements);
   $("mode").append(...[["sketch", "Sketch"], ["video", "Video"]].map(([id, name]) => el("button", { type: "button", textContent: name, attrs: { "data-mode": id }, on: { click: () => setMode(id) } })));
   $("keys").prepend(iconButton("previous", "Previous clip", () => step(-1)));

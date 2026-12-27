@@ -38,9 +38,11 @@ export function warnings({ scene, clip, index }, take, checks = {}, list = T.lis
   const found = [];
   const before = index ? scene.clips[index - 1] : null;
   const next = scene.clips[index + 1];
-  const basis = checks[clip.id]?.basis;
+  // Two bases, with and without an own music track, so that choosing one marks nothing as changed.
+  const { basis, bases } = checks[clip.id] || {};
+  const known = bases || (basis ? [basis] : []);
   const edited = take.prompt_mark && take.prompt_mark !== mark(clip.prompt?.text || "");
-  if (edited || (take.prompt_basis && basis && take.prompt_basis !== basis)) found.push("The clip or its prompt changed after this take was made.");
+  if (edited || (take.prompt_basis && known.length && !known.includes(take.prompt_basis))) found.push("The clip or its prompt changed after this take was made.");
   if (take.parent && before && chosenTake(before, list)?.id !== take.parent) found.push("It carries on from a take that is no longer the chosen one of the clip before. Make it again to match.");
   if (next?.continues && take.continuable === false) found.push("The next clip carries on from this one, but this take can no longer be carried on from. Make it again.");
   return found;

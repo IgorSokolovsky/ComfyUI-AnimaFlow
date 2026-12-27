@@ -11,9 +11,9 @@ const TOUR = [
   ["work", "Takes of the selected clip", "Make the clip, watch each take and approve the one you like. A clip that carries on starts from the approved take of the clip before."],
   ["ask", "Tell the writer what to change", "Write it in your own words, for example “let them argue”. Undo takes any change back."],
   ["left", "Script, cast and places", "Click a line to go to that moment. Cast & places holds everyone and everything in the film. Setup holds your picture and video workflows."],
-  ["right", "The selected clip", "Shots, pictures, length and the scene, in sections you can fold. Its video prompt is here too, ready to copy into your workflow."],
+  ["right", "The selected clip, and Finish", "Shots, pictures, length and the scene, in sections you can fold. Under Finish you join the approved clips, with music and subtitles."],
   ["time", "The timeline", "Every clip in order. Click one to select it, then drag its right edge to change its length. Drag along the scene names to move through the film."],
-  ["steps", "How far you are", "Story, pictures, prompts and approved clips, each with its count. Click one to go there. On the right is what is being made."],
+  ["steps", "How far you are", "Story, pictures, prompts, approved clips and the joined film. Click one to go there. On the right is what is being made."],
   ["my-characters", "My characters", "Make people once and use them in any film. You can also save someone from a film there."]];
 let step = -1;
 let before = null;

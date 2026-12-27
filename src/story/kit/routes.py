@@ -4,7 +4,9 @@ import time
 
 from . import clips, gallery, make
 from .errors import AppError
-from .film import clean_person
+from .film import clean_film, clean_person
+from .film_out import audio_files
+from .finish import NO_MUSIC, for_video
 from .library import is_minor
 from .pictures import TYPES, File, read_picture
 from .video.checks import review
@@ -53,8 +55,19 @@ def create_project(context, match, body):
 
 
 def _reviewed(film):
-    """The page shows what to look at in each clip after every save."""
-    return dict(film, checks=review(film))
+    """The page shows what to look at in each clip after every save. bases holds the clip's basis with and
+    without its own music text, so that only changing the music does not count as a changed clip."""
+    seen = for_video(film)
+    checks = review(seen)
+    other = review(film if seen is not film else dict(film, music=NO_MUSIC))
+    for scene in film["scenes"]:
+        for clip in scene["clips"]:
+            found = checks[clip["id"]]
+            found["bases"] = [found["basis"], other[clip["id"]]["basis"]]
+            # A clip that is not made yet keeps the note: its prompt should be written again first.
+            if clip["approved"] and clip["prompt"]["basis"] == found["bases"][1]:
+                found["notes"] = [note for note in found["notes"] if note["about"] != "changed"]
+    return dict(film, checks=checks)
 
 
 def get_project(context, match, body):
@@ -106,10 +119,24 @@ def delete_character(context, match, body):
     return {"deleted": True}
 
 
+def _video_prompt(context, film_data, args):
+    """The writer's video step. With an own track it is told there is no music, and that sentence is not
+    handed back as the film's music."""
+    seen = for_video(dict(film_data, finish=clean_film(film_data)["finish"]))
+    work = context.writer.prepare("video", seen, args)
+    if seen.get("music") == film_data.get("music"):
+        return work
+    return lambda: {name: value for name, value in work().items() if name != "music"}
+
+
 def start_writer(context, match, body):
     context.refuse_key(body)
-    return {"job": context.jobs.start(context.writer.prepare(
-        match["step"], _need(body, "film"), body.get("args", {})))}
+    film, args = _need(body, "film"), body.get("args", {})
+    if match["step"] == "video" and isinstance(film, dict):
+        work = _video_prompt(context, film, args)
+    else:
+        work = context.writer.prepare(match["step"], film, args)
+    return {"job": context.jobs.start(work)}
 
 
 def get_job(context, match, body):
@@ -117,6 +144,8 @@ def get_job(context, match, body):
 
 
 def copy_check(context, match, body):
+    if body.get("id") and body.get("clip"):
+        return clips.copy_prompt(context, body["id"], _need(body, "film"), _need(body, "text"), body["clip"])
     return context.assistant.copy(_need(body, "film"), _need(body, "text"), body.get("person"),
                                   body.get("clip"))
 
@@ -231,6 +260,28 @@ def collect_take(context, match, body):
     return clips.collect(context, match["id"], _need(body, "run"))
 
 
+# ---- the finished film ----
+
+def list_audio(context, match, body):
+    return {"files": audio_files(context.settings.values()["input_dir"])}
+
+
+def join_film(context, match, body):
+    return clips.joining(context, match["id"], body)
+
+
+def join_status(context, match, body):
+    return context.films.status(match["id"], match["run"])
+
+
+def stop_join(context, match, body):
+    return context.films.stop(match["id"], match["run"])
+
+
+def list_films(context, match, body):
+    return clips.finished(context, match["id"])
+
+
 TAKES_A_FILE = (upload_picture,)
 TAKES_A_WORKFLOW = (save_workflow, make_picture, make_clip)
 
@@ -272,6 +323,11 @@ ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in
     ("GET", _P + r"/takes", list_takes),
     ("POST", _P + r"/clips/make", make_clip),
     ("POST", _P + r"/takes/collect", collect_take),
+    ("GET", r"/api/audio", list_audio),
+    ("POST", _P + r"/film", join_film),
+    ("GET", _P + r"/film/(?P<run>[0-9a-f]{16})", join_status),
+    ("DELETE", _P + r"/film/(?P<run>[0-9a-f]{16})", stop_join),
+    ("GET", _P + r"/films", list_films),
     ("GET", r"/api/gallery/page/(?P<page>[0-9]{1,4})", list_gallery),
     ("GET", r"/api/gallery/(?P<picture>[0-9a-f]{2,8000})(?P<small>/small)?", gallery_file),
 )]

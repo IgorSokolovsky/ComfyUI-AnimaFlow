@@ -15,7 +15,7 @@ export function keyAction(event, state) {
 
 export const targetState = (target) => ({
   typing: Boolean(target.closest?.("input:not([type=range]), textarea, [contenteditable=true]")),
-  onControl: Boolean(target.closest?.("input, textarea, select, button, summary, a")),
+  onControl: Boolean(target.closest?.("input, textarea, select, button, summary, a, audio, video")),
 });
 
 const PRESSES = ["pointerdown", "mousedown", "click", "dblclick", "auxclick", "contextmenu"];

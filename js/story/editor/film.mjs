@@ -48,6 +48,9 @@ export function addVersion(row, version) {
   else usePicture(row, version.id);
 }
 
+export const FINISH = { track: "", volume: 50, clip_volume: 100, quieter: true, fade: "cut", subtitles: "off", upscale: false };
+export const finishOf = (film) => ({ ...FINISH, ...film.finish });
+
 // Every clip in order, with its scene and start time: {scene, clip, number, index, at}.
 export function timeline(film) {
   let at = 0;

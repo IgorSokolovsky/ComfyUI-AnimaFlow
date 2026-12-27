@@ -13,12 +13,14 @@ import { initTimeline, stopTrim } from "./timeline.mjs";
 import { openFilms } from "./films.mjs";
 import { aim, endGuide, guideOpen, hideGuide, startGuide, watchGuide } from "./guide.mjs";
 import { leaveFull } from "./full.mjs";
-import { closeDialogs, dialogs, host, listen, unlisten } from "./host.mjs";
+import { closeDialogs, dialogs, host, hush, listen, unlisten } from "./host.mjs";
 import { isolate, keyAction, targetState } from "./events.mjs";
 import { loadSettings } from "./settings.mjs";
 import { watchTimelineWheel } from "./wheel.mjs";
 import { filmBusy, stopAll, stopFilm } from "./make.mjs";
-import { closeMenu, menuShown, watchSetup } from "./setup.mjs";
+import { watchSetup } from "./setup.mjs";
+import { closeMenu, menuShown } from "./menu.mjs";
+import { J, forgetJoin, openJoin } from "./join.mjs";
 import { chooseWorkflow, loadWorkflows } from "./workflows.mjs";
 import { onCapture } from "../run.mjs";
 import { T } from "./takes.mjs";
@@ -31,7 +33,7 @@ let unwatch = [];
 
 async function leave() {
   if (S.work && !await ask("The writer is still working. Leave and lose the part it is writing now?", "Leave")) return false;
-  if (filmBusy(S.id) && !await ask("Pictures or clips are still being made. Leave and stop them?", "Stop and leave")) return false;
+  if (filmBusy(S.id) && !await ask("Something is still being made. Leave and stop it?", "Stop and leave")) return false;
   if (dirty() && !S.readOnly) await save();
   if (dirty() && !await ask("This film has unsaved changes. Leave and lose them?", "Leave without saving")) return false;
   if (S.id) stopFilm(S.id);
@@ -136,6 +138,7 @@ export function buildEditor() {
   isolate(host.root, onKey);
   $("play").append(icon("play"));
   onDraw("remember", () => { if (S.id) remember(S.id); });
+  onDraw("join", () => { if (J.film !== S.id) openJoin(S.id); }); // before the bar, which reads it
   onDraw("bar", () => paintBar({ films }));
   onDraw("problem", () => paintProblem(() => openFilm(S.id, { quiet: true }).catch((error) => notice(error.message))));
   onDraw("steps", paintSteps);
@@ -167,7 +170,11 @@ export function startEditor(keep) {
     }
     aim();
   });
-  listen(document, "visibilitychange", () => { if (document.hidden && S.playing) setPlaying(false); });
+  listen(document, "visibilitychange", () => {
+    if (!document.hidden) return;
+    if (S.playing) setPlaying(false);
+    hush();
+  });
   unwatch = [watchSetup(), onCapture((kind, found) => chooseWorkflow(kind, { source: "stored", name: found.name, ready: found.output }))];
 }
 
@@ -204,8 +211,9 @@ export function pauseEditor() {
   stopAll();
   stopTrim();
   if (S.playing) setPlaying(false);
-  host.hush?.();
-  T.film = null; // the takes are listed again when the editor comes back
+  hush();
+  T.film = null; // the takes and finished films are listed again when the editor comes back
+  forgetJoin();
   S.work = null;
   S.item = null;
   hideGuide();

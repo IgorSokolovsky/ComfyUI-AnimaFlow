@@ -7,7 +7,7 @@ let open = null;
 function read() {
   if (open) return open;
   try { open = new Set(JSON.parse(localStorage.getItem(KEY))); } catch { open = null; }
-  if (!open || !open.size) open = new Set(["shot", "prompt"]);
+  if (!open || !open.size) open = new Set(["shot", "prompt", "join"]);
   return open;
 }
 

@@ -2,7 +2,7 @@
 import { api } from "./api.mjs";
 import { clipAt, restingTime, timeline, total } from "./film.mjs";
 import { ProjectLock, tokenFor } from "./lock.mjs";
-import { dialogs, focusInside, host, listen } from "./host.mjs";
+import { dialogs, focusInside, host, hush, listen } from "./host.mjs";
 
 const AUTOSAVE_MS = 2000;
 const UNDO_LIMIT = 50;
@@ -12,6 +12,7 @@ export const S = {
   clip: null,            // id of the selected clip
   item: null,            // {kind, id} when a character, place or object is selected instead
   time: 0, playing: false, scale: 12, tab: "script",
+  right: "clip",         // or "finish"
   readOnly: false, saveText: "", problem: null, // problem: {text, action: "takeover" | "reload"}
   said: null,            // the writer's last message: {text, blocked, undo, settings}
   work: null,            // {text, stop} while the writer is busy
@@ -47,7 +48,7 @@ function drawAfterClick(except) {
   else draw(except);
 }
 
-const COPIED = ["title", "type", "idea", "style", "shape", "minutes", "cast_size", "synopsis", "music", "characters", "places", "objects", "episodes", "scenes"];
+const COPIED = ["title", "type", "idea", "style", "shape", "minutes", "cast_size", "synopsis", "music", "characters", "places", "objects", "episodes", "scenes", "finish"];
 const filmOf = (data) => Object.fromEntries(COPIED.map((name) => [name, data[name]]));
 
 export const clips = () => S.film ? timeline(S.film) : [];
@@ -65,6 +66,7 @@ export function select(id, { keepTime = false } = {}) {
   S.clip = id;
   S.item = null;
   S.said = null;
+  if (!keepTime) S.right = "clip";
   if (!keepTime) S.time = S.playing ? entry.at : restingTime(entry);
   draw();
 }
@@ -171,12 +173,12 @@ function lockLost() {
 }
 
 export function close() {
-  host.hush?.(); // no take may keep sounding while another film loads
+  hush(); // nothing may keep sounding while another film loads
   clearTimeout(timer);
   clearTimeout(later);
   const released = lock ? lock.release() : Promise.resolve();
   lock = null;
-  Object.assign(S, { id: null, film: null, clip: null, item: null, time: 0, playing: false, readOnly: false, saveText: "", problem: null, said: null, work: null, checks: {} });
+  Object.assign(S, { id: null, film: null, clip: null, item: null, time: 0, playing: false, right: "clip", readOnly: false, saveText: "", problem: null, said: null, work: null, checks: {} });
   edits = saved = 0;
   stale = false;
   forgetUndo();

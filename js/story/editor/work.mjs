@@ -36,9 +36,10 @@ function actions(entry, takes, shown, state) {
   if (S.readOnly) return [];
   const approved = shown && shown.id === clip.approved;
   const missing = sceneSpecs(S.film, S.id, scene.id);
+  const open = missing.some((spec) => !stateOf(keyOf(spec))); // not all of them queued yet
   return [shown ? button(approved ? "Approved" : "Approve take " + shown.n, () => approve(clip.id, shown.id), waitingHere() ? "go" : "", { disabled: approved }) : null,
     state ? null : button(takes.length ? "Make another" : "Make this clip", () => enqueue([clipSpec(S.id, entry)])),
-    missing.length > 1 ? button("Make scene " + number, () => enqueue(missing), "bare") : null];
+    missing.length > 1 && open ? button("Make scene " + number, () => enqueue(missing), "bare") : null];
 }
 
 function paint() {
@@ -55,7 +56,7 @@ function paint() {
   const state = stateOf(key);
   const failed = !state && M.failed.get(key);
   const notes = warnings(entry, shown, S.checks);
-  const next = JSON.stringify([clip.id, clip.approved, takes.map((take) => take.id), shown?.id, state?.waiting ?? null, failed, notes, S.readOnly, waitingHere(), Boolean(W.chosen.video), T.error, sceneSpecs(S.film, S.id, entry.scene.id).length, entry.number, entry.index]);
+  const next = JSON.stringify([clip.id, clip.approved, takes.map((take) => take.id), shown?.id, state?.waiting ?? null, failed, notes, S.readOnly, waitingHere(), Boolean(W.chosen.video), T.error, sceneSpecs(S.film, S.id, entry.scene.id).map((spec) => Boolean(stateOf(keyOf(spec)))), entry.number, entry.index]);
   if (next === painted && box.firstChild) return;
   painted = next;
   const focused = box.contains(document.activeElement) ? document.activeElement.textContent : null;

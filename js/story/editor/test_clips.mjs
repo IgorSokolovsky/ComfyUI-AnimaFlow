@@ -37,6 +37,8 @@ const newFilm = () => ({ music: "", characters: [], places: [], objects: [], epi
   const second = take("u1", "bbbb", 1, { parent: "t2" });
   assert.deepEqual(warnings(all[1], second, { bbbb: { basis: "b" } }, list), []);
   assert.match(warnings(all[1], second, { bbbb: { basis: "other" } }, list)[0], /changed after this take/);
+  assert.deepEqual(warnings(all[1], second, { bbbb: { basis: "other", bases: ["other", "b"] } }, list), [], "made with or without the own track");
+  assert.match(warnings(all[1], second, { bbbb: { basis: "b", bases: ["x", "y"] } }, list)[0], /changed after this take/);
   assert.deepEqual(warnings(all[1], { ...second, prompt_mark: mark("p bbbb") }, {}, list), []);
   assert.match(warnings(all[1], { ...second, prompt_mark: mark("older text") }, {}, list)[0], /changed after this take was made/);
   assert.match(warnings(all[1], { ...second, parent: "t1" }, {}, list)[0], /no longer the chosen one/);

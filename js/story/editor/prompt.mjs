@@ -31,7 +31,7 @@ async function copyPrompt(entry) {
   Object.assign(state, { busy: "Checking the prompt…", said: null, copied: "", files: [] });
   draw();
   try {
-    const answer = await api("POST", "api/assistant/copy", { film: S.film, text, clip: clip.id, person: null });
+    const answer = await api("POST", "api/assistant/copy", { film: S.film, id: film, text, clip: clip.id, person: null });
     if (S.id !== film) return;
     if (answer.blocked) state.said = { blocked: answer.blocked };
     else {

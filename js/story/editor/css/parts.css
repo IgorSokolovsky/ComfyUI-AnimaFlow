@@ -70,3 +70,13 @@
 .wtn-studio .making > * + * { margin-top: 8px; }
 .wtn-studio .setup .sec + .sec, .wtn-studio .setup > .sec + .row { margin-top: 8px; }
 .wtn-studio .setup > * + * { margin-top: 8px; }
+
+/* The Finish panel */
+.wtn-studio .side > div > .tabs { margin-bottom: 14px; }
+.wtn-studio .side audio { display: block; width: 100%; height: 34px; }
+.wtn-studio .finished-files li { border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; }
+.wtn-studio .finished-files li + li { margin-top: 8px; }
+.wtn-studio .finished-files li > * { display: block; }
+.wtn-studio .finished-files li > .row { display: flex; margin-top: 8px; }
+.wtn-studio .finished-files a.btn { padding: 0 8px; }
+.wtn-studio video.finished { display: block; width: 100%; max-height: 72vh; background: #000; border-radius: 9px; }

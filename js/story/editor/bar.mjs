@@ -4,6 +4,7 @@ import { S, canUndo, draw, edit, select, takeOver, undoLast } from "./store.mjs"
 import { hasPrompt, missing, timeline } from "./film.mjs";
 import { T, approvedCount, approvedTake, clipStep, sceneSpecs } from "./takes.mjs";
 import { waitingHere } from "./work.mjs";
+import { J } from "./join.mjs";
 import { busy, enqueue, missingJobs, statusLine, stopAll } from "./make.mjs";
 import { openSetup } from "./setup.mjs";
 import { W } from "./workflows.mjs";
@@ -56,9 +57,26 @@ function nextPrompts() {
 
 function nextClips() {
   const step = T.loaded ? clipStep(S.film, W.chosen) : null;
-  if (!step) return null;
+  if (!step) return join();
   const run = { setup: openSetup, scene: () => enqueue(sceneSpecs(S.film, S.id, step.scene)), jump: () => select(step.clip) }[step.action];
   return button(step.label, run, "go");
+}
+
+// With every clip approved the film can be joined. The Finish panel holds the button that starts it.
+export function joinStep({ total, approved, joined, joining, open }) {
+  return total > 0 && approved === total && !joined && !joining && !open ? "Join the film" : "";
+}
+
+const showFinish = () => {
+  S.item = null;
+  S.right = "finish";
+  draw();
+};
+
+function join() {
+  if (!T.loaded || !J.loaded) return null;
+  const label = joinStep({ total: timeline(S.film).length, approved: approvedCount(S.film), joined: J.files.length > 0, joining: Boolean(J.state), open: S.right === "finish" });
+  return label ? button(label, showFinish, "go") : null;
 }
 
 // While the selected take waits for a decision, the filled button is under the player.
@@ -125,6 +143,7 @@ export function paintSteps() {
   const approved = approvedCount(S.film);
   box.replaceChildren(one("Story", model.story, tab("script")), one("Pictures", model.pictures, tab("library")), one("Prompts", model.prompts, showPrompts),
     one("Clips", { text: approved + " of " + total, done: total > 0 && approved === total }, showClips),
+    one("Film", { text: J.state ? "Joining" : J.files.length ? "Joined" : "Not joined", done: !J.state && J.files.length > 0 }, showFinish),
     el("p", { className: "soft small", attrs: { role: "status", "data-id": "making-line" }, textContent: busy() ? statusLine() : S.work ? S.work.text : statusLine() || "The writer is not busy." }));
   if (place >= 0) box.querySelectorAll("button")[place].focus({ preventScroll: true });
 }

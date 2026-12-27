@@ -1,37 +1,17 @@
 // The Setup tab: the picture workflows and ComfyUI's memory.
 import { button, dialog, el } from "./dom.mjs";
-import { closeDialogs, host } from "./host.mjs";
-import { isolate } from "./events.mjs";
+import { closeDialogs } from "./host.mjs";
+import { openMenu } from "./menu.mjs";
 import { busy, watchers } from "./make.mjs";
 import { comfy, release } from "./runner.mjs";
 import { section } from "./sections.mjs";
 import { S, draw } from "./store.mjs";
 import { KINDS, W, chooseWorkflow, clearWorkflow, watchWorkflows } from "./workflows.mjs";
 import { captured, listWorkflows, readWorkflow } from "../run.mjs";
-import { activeOverlayRef, closeOverlayIfOwnedBy } from "../../shared/overlay.mjs";
-import { openSearchMenu } from "../../shared/search_menu.mjs";
 
 let memory = { line: "", freeing: false };
-let layer = null;
-let menuOpen = false;
-
-export const menuShown = () => menuOpen;
-export function closeMenu() {
-  for (const [kind] of KINDS) closeOverlayIfOwnedBy(menuKey(kind));
-}
 
 const menuKey = (kind) => "wtn-story-workflow:" + kind;
-
-// The menu has to sit inside the editor while it is full screen, or it would not be seen.
-function menuDocument() {
-  if (!layer) {
-    layer = document.createElement("div");
-    isolate(layer);
-    document.body.append(layer);
-  }
-  return { createElement: (tag) => document.createElement(tag), getElementById: (id) => document.querySelector("#" + id),
-    head: document.head, body: host.full ? host.root : layer, defaultView: window };
-}
 
 const menuItem = (path) => {
   const slash = path.lastIndexOf("/");
@@ -54,22 +34,16 @@ function fromFile(kind) {
   input.click();
 }
 
-function openMenu(kind, anchorEl) {
+function chooseFrom(kind, anchorEl) {
   const chosen = W.chosen[kind];
   const canvas = captured(kind);
-  const handle = openSearchMenu({
-    ctx: { doc: menuDocument(), getCanvasEl: () => comfy.app.canvas?.canvas },
-    anchorEl,
-    ownerKey: menuKey(kind),
+  openMenu(menuKey(kind), anchorEl, {
     items: listWorkflows(comfy.api).then((paths) => paths.filter((path) => path.endsWith(".json")).map(menuItem)), // the server takes no other
     currentId: chosen?.source === "saved" ? chosen.path : null,
     extra: [...(canvas ? [{ label: "Use the open canvas", onPick: () => chooseWorkflow(kind, { source: "stored", name: canvas.name, ready: canvas.output }) }] : []),
       { label: "From a file...", onPick: () => fromFile(kind) }],
     onPick: (path) => chooseWorkflow(kind, { source: "saved", name: path, path, read: () => readWorkflow(comfy.api, path) }),
-    // Later, so the Escape that closed the menu does not also leave full screen.
-    onClose: () => setTimeout(() => { menuOpen = Boolean(activeOverlayRef.current); }),
   });
-  menuOpen = Boolean(handle);
 }
 
 export const shortName = (name) => name.replace(/\.json$/i, "");
@@ -78,7 +52,7 @@ const technical = (note) => note.startsWith("Kept "); // counts of what was fill
 function workflowRow([kind, title, what, need]) {
   const chosen = W.chosen[kind];
   const state = W.state[kind] || {};
-  const choose = button("Choose", () => openMenu(kind, choose), "", { disabled: Boolean(state.busy) });
+  const choose = button("Choose", () => chooseFrom(kind, choose), "", { disabled: Boolean(state.busy) });
   const notes = state.notes || [];
   const row = section("setup-" + kind, title, chosen ? shortName(chosen.name) : "Not chosen",
     el("p", { className: "soft small", textContent: what + " " + need }),
