@@ -1,0 +1,72 @@
+/* Colours, type and controls. Every rule stays inside the editor and its dialogs. */
+.wtn-studio {
+  --bg: var(--wtn-bg, #0e1116); --panel: var(--wtn-surface, #151a21); --panel-2: var(--wtn-surface-2, #1b212a); --console: var(--wtn-console, #0a0d12);
+  --line: var(--wtn-line, #28303b); --line-soft: var(--wtn-line-soft, #1f2731); --ink: var(--wtn-ink, #e7ecf3); --dim: var(--wtn-ink-dim, #93a0b1); --faint: var(--wtn-ink-faint, #5f6c7d);
+  --accent: var(--wtn-accent, #2dd4bf); --accent-strong: var(--wtn-accent-strong, #34e5d2); --accent-deep: var(--wtn-accent-deep, #14b8a6); --on-accent: var(--wtn-on-accent, #062420);
+  --ok: var(--wtn-ok, #4ade80); --warn: var(--wtn-warn, #fbbf24); --bad: var(--wtn-bad, #f87171); --bad-ground: #3d2422;
+  color-scheme: dark; color: var(--ink); text-align: left; overflow-wrap: anywhere;
+  font: 400 14px/1.45 var(--wtn-font-ui, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+}
+.wtn-studio * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.wtn-studio [hidden] { display: none !important; }
+.wtn-studio h1, .wtn-studio h2, .wtn-studio h3, .wtn-studio p, .wtn-studio ol, .wtn-studio ul, .wtn-studio figure, .wtn-studio blockquote { margin: 0; padding: 0; color: inherit; }
+.wtn-studio ol, .wtn-studio ul { list-style: none; }
+.wtn-studio h1 { font-size: 28px; line-height: 1.2; font-weight: 600; }
+.wtn-studio h2 { font-size: 17px; line-height: 1.3; font-weight: 650; }
+.wtn-studio h3 { font-size: 14px; font-weight: 600; }
+.wtn-studio button, .wtn-studio input, .wtn-studio select, .wtn-studio textarea { font: inherit; color: inherit; margin: 0; }
+.wtn-studio :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wtn-studio fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.wtn-studio fieldset:disabled { opacity: .6; }
+.wtn-studio .soft { color: var(--dim); }
+.wtn-studio .look { color: var(--warn); }
+.wtn-studio .fine { color: var(--ok); }
+.wtn-studio .small { font-size: 12.5px; }
+.wtn-studio .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.wtn-studio .nowrap { flex-wrap: nowrap; }
+.wtn-studio .apart { justify-content: space-between; }
+.wtn-studio .stack > * + * { margin-top: 12px; }
+.wtn-studio .stack.tight > * + * { margin-top: 8px; }
+.wtn-studio .stack.tight:empty { display: none; }
+
+/* One filled button for the next step, muted for the rest, bare for tools. */
+.wtn-studio .btn { height: 32px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel-2); font-weight: 600; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.wtn-studio .btn:hover:not(:disabled) { border-color: var(--accent-deep); }
+.wtn-studio .btn.go { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.wtn-studio .btn.go:hover:not(:disabled) { background: var(--accent-strong); }
+.wtn-studio .btn.bare { background: none; border-color: transparent; color: var(--dim); padding: 0 8px; }
+.wtn-studio .btn.bare:hover:not(:disabled) { color: var(--ink); }
+.wtn-studio .btn:disabled, .wtn-studio .icon:disabled, .wtn-studio .play:disabled { opacity: .4; cursor: default; }
+.wtn-studio a.btn { display: inline-flex; align-items: center; color: inherit; text-decoration: none; }
+.wtn-studio .icon { width: 32px; height: 32px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; background: none; color: var(--dim); cursor: pointer; flex: none; }
+.wtn-studio .icon:hover:not(:disabled) { background: var(--panel-2); color: var(--ink); }
+.wtn-studio .icon svg, .wtn-studio .play svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.wtn-studio .chip { background: none; border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font-size: 12.5px; cursor: pointer; }
+.wtn-studio .chip:hover:not(:disabled) { background: var(--panel-2); }
+.wtn-studio .chip[aria-pressed=true], .wtn-studio .chip.fixed { background: var(--ink); border-color: var(--ink); color: var(--bg); font-weight: 500; }
+.wtn-studio .chip.fixed { cursor: default; }
+
+/* Fields */
+.wtn-studio input:not([type=range]), .wtn-studio textarea, .wtn-studio select { width: 100%; background: var(--console); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px; }
+.wtn-studio select { height: 32px; }
+.wtn-studio input:not([type=range]):hover:not(:disabled), .wtn-studio textarea:hover:not(:disabled), .wtn-studio select:hover:not(:disabled) { border-color: var(--accent-deep); }
+.wtn-studio input.short { width: 96px; }
+.wtn-studio input[type=range] { width: 100%; padding: 0; accent-color: var(--accent); }
+.wtn-studio textarea { display: block; resize: none; field-sizing: content; min-height: 34px; max-height: 220px; }
+.wtn-studio label, .wtn-studio .label { display: block; font-size: 12.5px; color: var(--dim); margin-bottom: 6px; }
+.wtn-studio ::placeholder { color: var(--dim); opacity: 1; }
+.wtn-studio summary { cursor: pointer; color: var(--dim); font-size: 12.5px; }
+.wtn-studio summary:hover { color: var(--ink); }
+.wtn-studio details > :not(summary) { margin-top: 10px; }
+.wtn-studio .note { font-size: 12.5px; margin-top: 6px; }
+.wtn-studio .stack.tight .note { margin: 0; }
+.wtn-studio .status { display: flex; align-items: baseline; gap: 8px; font-weight: 500; }
+.wtn-studio .busy { color: var(--dim); }
+.wtn-studio .busy::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--accent); vertical-align: 1px; animation: wtn-studio-busy 1.2s ease-in-out infinite alternate; }
+.wtn-studio .seg, .wtn-studio .tabs { display: flex; gap: 3px; padding: 3px; background: var(--console); border: 1px solid var(--line); border-radius: 9px; }
+.wtn-studio .seg button, .wtn-studio .tabs button { flex: 1 1 auto; height: 26px; padding: 0 8px; border: 0; border-radius: 6px; background: none; color: var(--dim); font-size: 13px; cursor: pointer; white-space: nowrap; }
+.wtn-studio .seg button:hover, .wtn-studio .tabs button:hover { color: var(--ink); }
+.wtn-studio .seg [aria-pressed=true], .wtn-studio .tabs [aria-pressed=true] { background: var(--panel-2); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--line); }
+.wtn-studio .offscreen { position: absolute; left: -10000px; top: 0; }
+@keyframes wtn-studio-busy { from { opacity: 1; } to { opacity: .2; } }
+@media (prefers-reduced-motion: reduce) { .wtn-studio .busy::before { animation: none; } }

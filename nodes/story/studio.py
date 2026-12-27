@@ -1,4 +1,4 @@
-"""Story Studio test node. All of its work happens in the browser (js/story/)."""
+"""Story Studio node. All of its work happens in the browser and in src/story/kit_api.py."""
 from __future__ import annotations
 
 
@@ -8,8 +8,8 @@ class AnimaStoryStudio:
     CATEGORY = "AnimaFlow/Story"
     EXPERIMENTAL = True
     DESCRIPTION = (
-        "Test run of your own picture and video workflows from one node. "
-        "Use the buttons on the node; ComfyUI's Run button does nothing with it."
+        "Plan a film from idea to video prompts inside one node. "
+        "ComfyUI's Run button does nothing with it."
     )
     RETURN_TYPES = ()
     RETURN_NAMES = ()

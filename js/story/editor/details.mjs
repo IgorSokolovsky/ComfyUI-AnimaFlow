@@ -1,0 +1,28 @@
+// The right side: the selected clip.
+import { clipDetails } from "./clip.mjs";
+import { $, el } from "./dom.mjs";
+import { S, onDraw, selected } from "./store.mjs";
+
+const CONTROLS = "button, input, textarea, select, summary";
+
+// Draws new content and leaves the focus and the scroll position where they were.
+export function refill(box, key, content, scroller = box) {
+  const same = box.dataset.key === key;
+  const top = same ? scroller.scrollTop : 0;
+  const place = same ? Array.from(box.querySelectorAll(CONTROLS)).indexOf(document.activeElement) : -1;
+  box.dataset.key = key;
+  box.replaceChildren(content);
+  scroller.scrollTop = top;
+  if (place >= 0) box.querySelectorAll(CONTROLS)[place]?.focus({ preventScroll: true });
+}
+
+function paint() {
+  if (!S.film || !S.film.episodes.length) return; // the start screen fills this side
+  const entry = selected();
+  const content = entry ? clipDetails(entry) : [el("p", { className: "soft", textContent: "Select a clip to see its details." })];
+  refill($("right"), entry ? entry.clip.id : "", el("fieldset", { disabled: S.readOnly }, content));
+}
+
+export function initDetails() {
+  onDraw("right", paint);
+}

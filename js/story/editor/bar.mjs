@@ -1,0 +1,102 @@
+// The top bar with the next step, the message strip, and the steps line under the timeline.
+import { $, ask, button, el, iconButton, notice, show } from "./dom.mjs";
+import { S, canUndo, draw, edit, takeOver, undoLast } from "./store.mjs";
+import { byId, hasPrompt, missing, missingPicture, needs } from "./film.mjs";
+import { enterFull, leaveFull } from "./full.mjs";
+import { startGuide } from "./guide.mjs";
+import { host } from "./host.mjs";
+import { openItem } from "./script.mjs";
+import { setOpen } from "./sections.mjs";
+import { openSettings } from "./settings.mjs";
+import { openMyCharacters } from "./mine.mjs";
+import { stepsModel } from "./summaries.mjs";
+import { writeFilm, writePrompts } from "./writer.mjs";
+
+function nextStep() {
+  const next = S.film.episodes.length && !S.readOnly && !S.work ? missing(S.film) : null;
+  if (!next) return nextPicture();
+  const many = S.film.episodes.length > 1;
+  const begun = S.film.scenes.some((scene) => scene.episode === S.film.episodes[next.episode].id);
+  return button(begun || next.episode === 0 ? "Continue writing" : "Write episode " + (next.episode + 1) + (many ? " of " + S.film.episodes.length : ""), writeFilm, "go");
+}
+
+// Once the film is written, the next step is a picture. The open item shows its own next step.
+function nextPicture() {
+  if (S.readOnly || S.work || !S.film.scenes.length) return null;
+  if (S.item && needs(S.item.kind, byId(S.film[S.item.kind], S.item.id))) return null;
+  const next = missingPicture(S.film);
+  if (!next) return nextPrompts();
+  const name = next.row.name.length > 24 ? next.row.name.slice(0, 23) + "…" : next.row.name || "this";
+  const picture = next.kind === "objects" || !next.row.name ? "Make a picture of " + name : "Make " + name + "'s picture";
+  const label = { fit: "Fit " + name + " into the film", sheet: "Make " + name + "'s character sheet" }[next.want] || picture;
+  return button(label, () => openItem(next.kind, next.row.id), "go");
+}
+
+// With the pictures chosen, the video prompts are written scene by scene.
+function nextPrompts() {
+  const index = S.film.scenes.findIndex((scene) => scene.clips.some((clip) => !hasPrompt(clip)));
+  if (index < 0) return null;
+  const ids = S.film.scenes[index].clips.filter((clip) => !hasPrompt(clip)).map((clip) => clip.id);
+  return button("Write the prompts of scene " + (index + 1), () => {
+    setOpen("prompt", true);
+    S.item = null;
+    S.clip = ids[0];
+    writePrompts(ids);
+  }, "go");
+}
+
+// does: {films()} opens the list of films.
+export function paintBar(does) {
+  const bar = $("bar");
+  const written = Boolean(S.film && S.film.episodes.length);
+  const label = document.activeElement && bar.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") || document.activeElement.textContent : null;
+  const full = host.full ? "Back to the canvas" : "Full screen";
+  bar.replaceChildren(button((S.film ? S.film.title || "Film without a title" : "Your films") + " ▾", does.films, "bare film", { title: "Your films" }),
+    el("span", { id: "save-text", className: "soft small", textContent: S.saveText }),
+    el("div", { className: "row end nowrap" }, button("My characters", () => { openMyCharacters(); }, "bare", { id: "my-characters" }),
+      written ? iconButton("undo", "Undo", undoLast, { disabled: !canUndo() }) : null,
+      written ? iconButton("guide", "Guide", startGuide) : null, iconButton("settings", "Settings", openSettings),
+      iconButton("full", full, () => { (host.full ? leaveFull : enterFull)(); draw(); }), written ? nextStep() : null));
+  if (label) Array.from(bar.querySelectorAll("button")).find((node) => (node.getAttribute("aria-label") || node.textContent) === label)?.focus({ preventScroll: true });
+}
+
+export function paintProblem(reload) {
+  const box = $("problem");
+  const parts = [];
+  if (S.problem) {
+    parts.push(el("span", { textContent: S.problem.text }));
+    if (S.problem.action === "takeover") parts.push(button("Edit here instead", () => takeOver().catch((error) => notice(error.message))));
+    if (S.problem.action === "reload") {
+      parts.push(button("Load the saved version", async () => {
+        if (await ask("Load the saved version? Changes on this screen that are not saved will be lost.", "Load it")) await reload();
+      }));
+    }
+  } else if (S.keyProblem) {
+    parts.push(el("span", { textContent: S.keyProblem }), button("Open Settings", openSettings));
+  }
+  box.replaceChildren(...parts);
+  show(box, parts.length > 0);
+}
+
+function showPrompts() {
+  const clips = S.film.scenes.flatMap((scene) => scene.clips);
+  const first = clips.find((clip) => !hasPrompt(clip));
+  setOpen("prompt", true);
+  S.item = null;
+  if (first) S.clip = first.id;
+  draw();
+  $("right").querySelector("[data-sec=prompt]")?.scrollIntoView({ block: "nearest" });
+}
+
+const tab = (name) => () => { S.tab = name; draw(); };
+
+export function paintSteps() {
+  const box = $("steps");
+  if (!S.film || !S.film.episodes.length) return box.replaceChildren();
+  const model = stepsModel(S.film);
+  const place = Array.from(box.querySelectorAll("button")).indexOf(document.activeElement);
+  const one = (name, { text, done }, go) => el("button", { type: "button", on: { click: go } }, el("b", { textContent: name }), el("span", { className: done ? "fine" : "soft", textContent: text }));
+  box.replaceChildren(one("Story", model.story, tab("script")), one("Pictures", model.pictures, tab("library")), one("Prompts", model.prompts, showPrompts),
+    el("p", { className: "soft small", attrs: { role: "status" }, textContent: S.work ? S.work.text : "The writer is not busy." }));
+  if (place >= 0) box.querySelectorAll("button")[place].focus({ preventScroll: true });
+}

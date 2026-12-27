@@ -1,6 +1,6 @@
 /** Story Studio logic: workflow conversion, queueing and events. No DOM and no /scripts imports. */
 
-export const NODE_CLASS = "AnimaStoryStudio";
+export const NODE_CLASS = "AnimaStoryTest";
 export const SLOTS = ["picture", "video"];
 const PROJECT_RE = /^test-[0-9a-f]{8}$/;
 const VIRTUAL_MUTED = [2, 4];

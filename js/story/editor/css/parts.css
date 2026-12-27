@@ -1,0 +1,64 @@
+/* What the side columns hold: script, cast and places, the clip's sections. */
+.wtn-studio .tabs { margin-bottom: 16px; }
+.wtn-studio .side > details { margin-bottom: 16px; }
+.wtn-studio .episode { margin: 24px 0 12px; }
+.wtn-studio .script > li + li { margin-top: 16px; }
+.wtn-studio .script h3 { margin-bottom: 4px; }
+.wtn-studio .script button { display: block; width: calc(100% + 16px); margin: 0 -8px; padding: 6px 8px; text-align: left; background: none; border: 0; border-radius: 7px; cursor: pointer; }
+.wtn-studio .script button:hover, .wtn-studio .script .now { background: var(--panel-2); }
+.wtn-studio .script .what { display: block; font-size: 12.5px; color: var(--dim); }
+.wtn-studio .script q { display: block; quotes: none; }
+.wtn-studio .script q b { color: var(--who); font-weight: 600; margin-right: 6px; }
+.wtn-studio .kind + .kind { margin-top: 20px; }
+.wtn-studio .lib { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 10px; margin: 8px 0 10px; align-items: start; }
+.wtn-studio .lib.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.wtn-studio .tile { display: block; width: 100%; padding: 0; border: 0; background: none; text-align: left; cursor: pointer; min-width: 0; }
+.wtn-studio .pic { display: block; aspect-ratio: 16 / 9; border-radius: 7px; overflow: hidden; border: 1px solid var(--line); background: var(--console); margin-bottom: 5px; }
+.wtn-studio .pic.tall { aspect-ratio: 3 / 4; }
+.wtn-studio .pic img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.wtn-studio .pic.need { border: 1px dashed var(--warn); }
+.wtn-studio .tile:hover .pic { border-color: var(--accent); }
+.wtn-studio .tile b { display: block; font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtn-studio .tile small { display: block; font-size: 12px; }
+
+.wtn-studio .heading { margin-bottom: 12px; }
+.wtn-studio .sec { border: 1px solid var(--line); border-radius: 9px; background: var(--panel); overflow: hidden; }
+.wtn-studio .sec + .sec { margin-top: 8px; }
+.wtn-studio .sec summary { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px; list-style: none; color: var(--ink); font-weight: 600; font-size: 13.5px; background: var(--panel-2); }
+.wtn-studio .sec summary::-webkit-details-marker { display: none; }
+.wtn-studio .sec summary::after { content: ""; width: 7px; height: 7px; flex: none; border: solid var(--dim); border-width: 0 1.5px 1.5px 0; rotate: -45deg; }
+.wtn-studio .sec[open] summary::after { rotate: 45deg; }
+.wtn-studio .sec summary span { margin-left: auto; min-width: 0; font-weight: 400; font-size: 12.5px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtn-studio .sec summary:hover { color: var(--accent); }
+.wtn-studio .sec > .bd { margin: 0; padding: 12px; }
+.wtn-studio .sec .label.row, .wtn-studio .sec label .row { display: flex; }
+.wtn-studio .group + .group, .wtn-studio .group + div { margin-top: 14px; }
+.wtn-studio .group + .group { padding-top: 14px; border-top: 1px solid var(--line); }
+.wtn-studio .group > * + * { margin-top: 12px; }
+.wtn-studio .refs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.wtn-studio .refs li { font-size: 12px; min-width: 0; }
+.wtn-studio .refs .pic { aspect-ratio: 1; margin-bottom: 3px; }
+.wtn-studio .refs span:last-child { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtn-studio .files { display: grid; gap: 8px; list-style: decimal; padding-left: 22px; }
+.wtn-studio ol.files { list-style: decimal; padding-left: 22px; }
+.wtn-studio .files span { display: block; font-size: 12.5px; }
+.wtn-studio .side fieldset > details { margin-top: 12px; }
+
+/* Picture steps */
+.wtn-studio .shown { display: block; width: 100%; padding: 0; border: 0; border-radius: 9px; overflow: hidden; background: var(--console); cursor: zoom-in; }
+.wtn-studio .shown img { display: block; width: 100%; max-height: 360px; object-fit: contain; }
+.wtn-studio .versions { display: flex; flex-wrap: wrap; gap: 8px; }
+.wtn-studio .versions button { width: 64px; height: 64px; padding: 0; border: 0; border-radius: 7px; overflow: hidden; background: var(--console); cursor: pointer; }
+.wtn-studio .versions img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.wtn-studio .versions [aria-pressed=true], .wtn-studio .picks [aria-pressed=true] { box-shadow: 0 0 0 2px var(--accent); }
+.wtn-studio .alone { width: min(544px, 100%); margin: auto; }
+.wtn-studio .from { align-items: flex-start; gap: 16px; }
+.wtn-studio .from img { flex: none; width: 80px; height: 96px; object-fit: cover; object-position: top; border-radius: 7px; }
+.wtn-studio .easel { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+.wtn-studio .easel > .canvas { display: flex; gap: 12px; height: 420px; }
+.wtn-studio .canvas .versions { flex: none; flex-direction: column; flex-wrap: nowrap; overflow-y: auto; padding: 2px; }
+.wtn-studio .canvas .versions button { flex: none; }
+.wtn-studio .canvas .shown { position: relative; flex: 1; min-width: 0; background: var(--console) center / contain no-repeat; }
+.wtn-studio .canvas .shown img { position: absolute; inset: 0; height: 100%; max-height: none; }
+.wtn-studio .easel > .row { justify-content: center; }
+.wtn-studio .easel .stack textarea { max-height: 130px; }
