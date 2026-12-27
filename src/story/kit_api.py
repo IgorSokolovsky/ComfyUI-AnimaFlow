@@ -19,6 +19,7 @@ PREFIX = "/wtn/story/kit/"
 HEADER = "X-Story-Studio"
 TOKEN_HEADER = HEADER + "-Token"
 MAX_BODY = 2 * 1024 * 1024
+MAX_WORKFLOW_BODY = 6 * 1024 * 1024
 DRIVE = "/content/drive"
 _METHODS = ("GET", "POST", "PUT", "DELETE")
 _PICTURE_FILES = (routes.get_picture, routes.gallery_file)
@@ -49,7 +50,9 @@ def _find(method, path):
 
 def body_limit(method, path):
     handler = _find(method, path)[0]
-    return MAX_PICTURE if handler in routes.TAKES_A_FILE else MAX_BODY
+    if handler in routes.TAKES_A_FILE:
+        return MAX_PICTURE
+    return MAX_WORKFLOW_BODY if handler in routes.TAKES_A_WORKFLOW else MAX_BODY
 
 
 def check_access(method, path, headers):
@@ -77,8 +80,8 @@ def _bytes(method, headers, body, limit, message):
     return body
 
 
-def _json_body(method, headers, body):
-    raw = _bytes(method, headers, body, MAX_BODY, "The text is too large to send.")
+def _json_body(method, headers, body, limit):
+    raw = _bytes(method, headers, body, limit, "The text is too large to send.")
     if not raw:
         return {}
     if headers.get("content-type", "").split(";", 1)[0].strip().lower() != _JSON:
@@ -125,7 +128,7 @@ def dispatch(context, method, path, headers, body_bytes):
             body = {"data": _bytes(method, headers, body_bytes, MAX_PICTURE, "That picture is larger than 30 MB."),
                     "token": headers.get(TOKEN_HEADER.lower())}
         else:
-            body = _json_body(method, headers, body_bytes)
+            body = _json_body(method, headers, body_bytes, body_limit(method, path))
         answer = handler(context, match, body)
         if isinstance(answer, File):  # its address changes when the picture does
             return _answer(200, answer.data, answer.kind, "private, max-age=86400")

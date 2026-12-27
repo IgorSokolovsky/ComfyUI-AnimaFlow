@@ -70,3 +70,4 @@
 .wtn-studio .offscreen { position: absolute; left: -10000px; top: 0; }
 @keyframes wtn-studio-busy { from { opacity: 1; } to { opacity: .2; } }
 @media (prefers-reduced-motion: reduce) { .wtn-studio .busy::before { animation: none; } }
+.wtn-studio .btn.stop { color: var(--bad); border-color: rgba(248, 113, 113, .4); background: none; }

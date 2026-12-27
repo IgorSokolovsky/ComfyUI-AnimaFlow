@@ -62,3 +62,11 @@
 .wtn-studio .canvas .shown img { position: absolute; inset: 0; height: 100%; max-height: none; }
 .wtn-studio .easel > .row { justify-content: center; }
 .wtn-studio .easel .stack textarea { max-height: 130px; }
+
+/* A picture being made. */
+.wtn-studio .bar-track { display: block; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.wtn-studio .bar-track i { display: block; height: 100%; background: var(--accent); }
+.wtn-studio .tile .bar-track { margin: -2px 0 5px; }
+.wtn-studio .making > * + * { margin-top: 8px; }
+.wtn-studio .setup .sec + .sec, .wtn-studio .setup > .sec + .row { margin-top: 8px; }
+.wtn-studio .setup > * + * { margin-top: 8px; }

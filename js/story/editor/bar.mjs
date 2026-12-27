@@ -1,11 +1,13 @@
 // The top bar with the next step, the message strip, and the steps line under the timeline.
 import { $, ask, button, el, iconButton, notice, show } from "./dom.mjs";
 import { S, canUndo, draw, edit, takeOver, undoLast } from "./store.mjs";
-import { byId, hasPrompt, missing, missingPicture, needs } from "./film.mjs";
+import { hasPrompt, missing } from "./film.mjs";
+import { busy, enqueue, missingJobs, statusLine, stopAll } from "./make.mjs";
+import { openSetup } from "./setup.mjs";
+import { W } from "./workflows.mjs";
 import { enterFull, leaveFull } from "./full.mjs";
 import { startGuide } from "./guide.mjs";
 import { host } from "./host.mjs";
-import { openItem } from "./script.mjs";
 import { setOpen } from "./sections.mjs";
 import { openSettings } from "./settings.mjs";
 import { openMyCharacters } from "./mine.mjs";
@@ -13,6 +15,7 @@ import { stepsModel } from "./summaries.mjs";
 import { writeFilm, writePrompts } from "./writer.mjs";
 
 function nextStep() {
+  if (busy()) return button("Stop", () => stopAll(), "stop");
   const next = S.film.episodes.length && !S.readOnly && !S.work ? missing(S.film) : null;
   if (!next) return nextPicture();
   const many = S.film.episodes.length > 1;
@@ -20,16 +23,19 @@ function nextStep() {
   return button(begun || next.episode === 0 ? "Continue writing" : "Write episode " + (next.episode + 1) + (many ? " of " + S.film.episodes.length : ""), writeFilm, "go");
 }
 
-// Once the film is written, the next step is a picture. The open item shows its own next step.
+// Once the film is written, the next step is its missing pictures.
+export function pictureStep(film, filmId, chosen) {
+  const jobs = missingJobs(film, filmId);
+  if (!jobs.length) return null;
+  if (jobs.some((job) => !chosen[job.needs])) return { label: "Choose your picture workflows", jobs: null };
+  return { label: "Make " + jobs.length + " missing picture" + (jobs.length === 1 ? "" : "s"), jobs };
+}
+
 function nextPicture() {
   if (S.readOnly || S.work || !S.film.scenes.length) return null;
-  if (S.item && needs(S.item.kind, byId(S.film[S.item.kind], S.item.id))) return null;
-  const next = missingPicture(S.film);
-  if (!next) return nextPrompts();
-  const name = next.row.name.length > 24 ? next.row.name.slice(0, 23) + "…" : next.row.name || "this";
-  const picture = next.kind === "objects" || !next.row.name ? "Make a picture of " + name : "Make " + name + "'s picture";
-  const label = { fit: "Fit " + name + " into the film", sheet: "Make " + name + "'s character sheet" }[next.want] || picture;
-  return button(label, () => openItem(next.kind, next.row.id), "go");
+  const step = pictureStep(S.film, S.id, W.chosen);
+  if (!step) return nextPrompts();
+  return button(step.label, () => step.jobs ? enqueue(step.jobs) : openSetup(), "go");
 }
 
 // With the pictures chosen, the video prompts are written scene by scene.
@@ -56,7 +62,7 @@ export function paintBar(does) {
     el("div", { className: "row end nowrap" }, button("My characters", () => { openMyCharacters(); }, "bare", { id: "my-characters" }),
       written ? iconButton("undo", "Undo", undoLast, { disabled: !canUndo() }) : null,
       written ? iconButton("guide", "Guide", startGuide) : null, iconButton("settings", "Settings", openSettings),
-      iconButton("full", full, () => { (host.full ? leaveFull : enterFull)(); draw(); }), written ? nextStep() : null));
+      iconButton("full", full, () => { (host.full ? leaveFull : enterFull)(); draw(); }), written ? nextStep() : busy() ? button("Stop", () => stopAll(), "stop") : null));
   if (label) Array.from(bar.querySelectorAll("button")).find((node) => (node.getAttribute("aria-label") || node.textContent) === label)?.focus({ preventScroll: true });
 }
 
@@ -97,6 +103,6 @@ export function paintSteps() {
   const place = Array.from(box.querySelectorAll("button")).indexOf(document.activeElement);
   const one = (name, { text, done }, go) => el("button", { type: "button", on: { click: go } }, el("b", { textContent: name }), el("span", { className: done ? "fine" : "soft", textContent: text }));
   box.replaceChildren(one("Story", model.story, tab("script")), one("Pictures", model.pictures, tab("library")), one("Prompts", model.prompts, showPrompts),
-    el("p", { className: "soft small", attrs: { role: "status" }, textContent: S.work ? S.work.text : "The writer is not busy." }));
+    el("p", { className: "soft small", attrs: { role: "status", "data-id": "making-line" }, textContent: busy() ? statusLine() : S.work ? S.work.text : statusLine() || "The writer is not busy." }));
   if (place >= 0) box.querySelectorAll("button")[place].focus({ preventScroll: true });
 }

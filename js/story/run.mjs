@@ -202,7 +202,14 @@ export function pickPicture(images) {
   return images.find((i) => i.type === "output" && i.subfolder === "StoryStudio") || null;
 }
 
-const capture = { picture: null, video: null };
+const capture = { picture: null, edit: null, sheet: null, video: null };
+const captureWatchers = new Set();
+export const captured = (slot) => capture[slot];
+/** Returns a function that stops watching. */
+export function onCapture(fn) {
+  captureWatchers.add(fn);
+  return () => captureWatchers.delete(fn);
+}
 let lastStamp = 0;
 /** Orders choices against captures, also after a node is re-created. */
 const stamp = () => (lastStamp = Math.max(Date.now(), lastStamp + 1));
@@ -213,6 +220,27 @@ export async function captureCanvas(slot, app, name) {
   const result = await app.graphToPrompt();
   capture[slot] = { at: stamp(), name, output: result.output, workflow: result.workflow };
   for (const studio of studios) studio.adoptCapture();
+  for (const fn of captureWatchers) fn(slot, capture[slot]);
+}
+
+export async function listWorkflows(api) {
+  let items;
+  if (typeof api.listUserDataFullInfo === "function") {
+    items = await api.listUserDataFullInfo("workflows");
+  } else {
+    const response = await api.fetchApi("/userdata?dir=workflows&recurse=true");
+    items = response.status === 404 ? [] : await response.json();
+  }
+  return items
+    .map((i) => (typeof i === "string" ? i : i.path))
+    .filter((p) => p && p.toLowerCase().endsWith(".json"))
+    .sort();
+}
+
+export async function readWorkflow(api, path) {
+  const response = await api.getUserData(`workflows/${path}`);
+  if (response.status !== 200) throw new StudioError(`The saved workflow "${path}" could not be read.`);
+  return response.json();
 }
 
 export class Studio {
@@ -315,25 +343,12 @@ export class Studio {
     return true;
   }
 
-  async listSaved() {
-    const { api } = this.deps;
-    let items;
-    if (typeof api.listUserDataFullInfo === "function") {
-      items = await api.listUserDataFullInfo("workflows");
-    } else {
-      const response = await api.fetchApi("/userdata?dir=workflows&recurse=true");
-      items = response.status === 404 ? [] : await response.json();
-    }
-    return items
-      .map((i) => (typeof i === "string" ? i : i.path))
-      .filter((p) => p && p.toLowerCase().endsWith(".json"))
-      .sort();
+  listSaved() {
+    return listWorkflows(this.deps.api);
   }
 
-  async loadSaved(path) {
-    const response = await this.deps.api.getUserData(`workflows/${path}`);
-    if (response.status !== 200) throw new StudioError(`The saved workflow "${path}" could not be read.`);
-    return response.json();
+  loadSaved(path) {
+    return readWorkflow(this.deps.api, path);
   }
 
   async convert(data) {
@@ -366,7 +381,7 @@ export class Studio {
   }
 
   conversionMessage(slot, error) {
-    const use = slot === "picture" ? "pictures" : "video";
+    const use = slot === "picture" ? "new pictures" : "video";
     return `${short(error?.message ?? error)}\nYou can open the workflow on the canvas, right-click the canvas and pick "Story Studio: use this workflow for ${use}".`;
   }
 

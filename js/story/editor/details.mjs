@@ -9,11 +9,16 @@ const CONTROLS = "button, input, textarea, select, summary";
 export function refill(box, key, content, scroller = box) {
   const same = box.dataset.key === key;
   const top = same ? scroller.scrollTop : 0;
-  const place = same ? Array.from(box.querySelectorAll(CONTROLS)).indexOf(document.activeElement) : -1;
+  const active = document.activeElement;
+  const place = same ? Array.from(box.querySelectorAll(CONTROLS)).indexOf(active) : -1;
+  const caret = place >= 0 && typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null;
   box.dataset.key = key;
   box.replaceChildren(content);
   scroller.scrollTop = top;
-  if (place >= 0) box.querySelectorAll(CONTROLS)[place]?.focus({ preventScroll: true });
+  const next = place >= 0 ? box.querySelectorAll(CONTROLS)[place] : null;
+  next?.focus({ preventScroll: true });
+  // A redraw can come while someone types, for example when a picture is finished.
+  if (caret) next?.setSelectionRange?.(...caret);
 }
 
 function paint() {

@@ -3,6 +3,7 @@ import { api } from "./api.mjs";
 import { ask, button, dialog, el, field, image } from "./dom.mjs";
 import { pictureUrl } from "./film.mjs";
 import { listCharacters, personUrl, shared } from "./library.mjs";
+import { library, watchers } from "./make.mjs";
 import { describe } from "./people.mjs";
 import { pictureStage } from "./pictures.mjs";
 
@@ -132,7 +133,26 @@ export async function openMyCharacters() {
     }
   }
 
-  box.addEventListener("close", settle);
+  // Jobs keep running when this window closes; while it is open they go through what it holds.
+  const repaint = () => { if (box.isConnected && open) paintCentre(); };
+  const view = (id) => {
+    const person = people.find((other) => other.id === id);
+    if (!person) return null;
+    return { row: () => person, commit: async (apply) => {
+      apply(person);
+      save(person);
+      paintList();
+      repaint();
+      await saving;
+    } };
+  };
+  library.view = view;
+  watchers.add(repaint);
+  box.addEventListener("close", () => {
+    settle();
+    watchers.delete(repaint);
+    if (library.view === view) library.view = null;
+  });
   centre.replaceChildren(el("p", { className: "soft alone", textContent: "Loading…" }));
   try {
     people = await listCharacters();

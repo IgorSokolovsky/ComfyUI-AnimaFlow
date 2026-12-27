@@ -6,10 +6,10 @@ import { host, listen } from "./host.mjs";
 import { S } from "./store.mjs";
 
 const TOUR = [
-  ["bar", "Welcome to your film", "The teal button on the right shows the next step whenever there is one. Your work is saved by itself, and the film's name opens your other films."],
+  ["bar", "Welcome to your film", "The teal button on the right shows the next step whenever there is one, such as making all missing pictures with one click. Your work is saved by itself, and the film's name opens your other films."],
   ["stage", "Watch your film", "It plays here as a sketch: each clip shows what happens, with the dialogue as subtitles.", "Close this guide any time and press Play."],
   ["ask", "Tell the writer what to change", "Write it in your own words, for example “let them argue”. Undo takes any change back."],
-  ["left", "Script, cast and places", "Click a line to go to that moment. Cast & places holds everyone and everything in the film. Open one to make its picture."],
+  ["left", "Script, cast and places", "Click a line to go to that moment. Cast & places holds everyone and everything in the film. Setup holds your picture workflows."],
   ["right", "The selected clip", "Shots, pictures, length and the scene, in sections you can fold. Its video prompt is here too, ready to copy into your workflow."],
   ["time", "The timeline", "Every clip in order. Click one to select it, then drag its right edge to change its length. Drag along the scene names to move through the film."],
   ["steps", "How far you are", "Story, pictures and prompts, each with its count. Click one to go there. On the right is what the writer is doing."],

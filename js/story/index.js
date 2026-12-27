@@ -45,7 +45,9 @@ app.registerExtension({
     const use = (slot) => () => run("AnimaStoryTest", (m) => m.useCanvas(slot));
     return [
       null,
-      { content: "Story Studio: use this workflow for pictures", callback: use("picture") },
+      { content: "Story Studio: use this workflow for new pictures", callback: use("picture") },
+      { content: "Story Studio: use this workflow for editing pictures", callback: use("edit") },
+      { content: "Story Studio: use this workflow for character sheets", callback: use("sheet") },
       { content: "Story Studio: use this workflow for video", callback: use("video") },
     ];
   },

@@ -17,15 +17,23 @@ import { closeDialogs, dialogs, host, listen, unlisten } from "./host.mjs";
 import { isolate, keyAction, targetState } from "./events.mjs";
 import { loadSettings } from "./settings.mjs";
 import { watchTimelineWheel } from "./wheel.mjs";
+import { filmBusy, stopAll, stopFilm } from "./make.mjs";
+import { closeMenu, menuShown, watchSetup } from "./setup.mjs";
+import { chooseWorkflow, loadWorkflows } from "./workflows.mjs";
+import { onCapture } from "../run.mjs";
 
 let opening = 0;
 let guideSeen = true;
 let remember = () => {}; // keeps the open film's id in the node
+let unwatch = [];
 
 async function leave() {
   if (S.work && !await ask("The writer is still working. Leave and lose the part it is writing now?", "Leave")) return false;
+  if (filmBusy(S.id) && !await ask("Pictures are still being made. Leave and stop them?", "Stop and leave")) return false;
   if (dirty() && !S.readOnly) await save();
-  return !dirty() || ask("This film has unsaved changes. Leave and lose them?", "Leave without saving");
+  if (dirty() && !await ask("This film has unsaved changes. Leave and lose them?", "Leave without saving")) return false;
+  if (S.id) stopFilm(S.id);
+  return true;
 }
 
 async function showHome() {
@@ -66,7 +74,7 @@ async function openFilm(id, { quiet = false } = {}) {
 const films = () => openFilms({
   open: openFilm,
   create: home,
-  removing: async (id) => { if (id === S.id) { opening += 1; await close(); remember(null); await showHome(); } },
+  removing: async (id) => { stopFilm(id); if (id === S.id) { opening += 1; await close(); remember(null); await showHome(); } },
 });
 
 function offerGuide() { // once, when the first film is ready to look at
@@ -80,7 +88,11 @@ function onKey(event) {
   if (!action) return;
   event.preventDefault();
   if (action === "close-guide") return endGuide();
-  if (action === "leave-full") { leaveFull(); return draw(); }
+  if (action === "leave-full") {
+    if (menuShown()) return; // Escape closed the menu
+    leaveFull();
+    return draw();
+  }
   if (!S.film) return;
   if (action === "save") return save();
   if (action === "undo") return undoLast();
@@ -145,9 +157,13 @@ export function startEditor(keep) {
     if (host.full && document.fullscreenElement !== host.root) { leaveFull(); draw(); }
     aim();
   });
+  unwatch = [watchSetup(), onCapture((kind, found) => {
+    if (kind !== "video") chooseWorkflow(kind, { source: "stored", name: found.name, ready: found.output });
+  })];
 }
 
 export async function openWanted(id) {
+  loadWorkflows().catch((error) => notice(error.message));
   try {
     const settings = await loadSettings();
     guideSeen = Boolean(settings.values.guide_seen);
@@ -174,6 +190,9 @@ export function pauseEditor() {
   remember = () => {};
   host.epoch += 1;
   opening += 1;
+  for (const stop of unwatch.splice(0)) stop();
+  closeMenu();
+  stopAll();
   stopTrim();
   if (S.playing) setPlaying(false);
   S.work = null;

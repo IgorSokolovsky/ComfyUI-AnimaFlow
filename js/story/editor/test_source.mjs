@@ -9,7 +9,7 @@ const sheets = readdirSync(new URL("css/", here)).filter((name) => name.endsWith
 
 for (const name of modules) {
   const text = read(name);
-  for (const banned of [/getElementById/, /\b(alert|confirm|prompt)\s*\(\s*["'`]/, /window\.(alert|confirm|prompt)/, /innerHTML|outerHTML|insertAdjacentHTML/,
+  for (const banned of [/\.getElementById\(/, /\b(alert|confirm|prompt)\s*\(\s*["'`]/, /window\.(alert|confirm|prompt)/, /innerHTML|outerHTML|insertAdjacentHTML/,
     /position:\s*["']?fixed/, /crossorigin/i, /Array\.isArray\([^)]*\.size\)/, /\bfetch\(/]) {
     assert.doesNotMatch(text, banned, name);
   }

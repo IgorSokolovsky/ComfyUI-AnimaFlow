@@ -67,6 +67,18 @@ class Pictures:
                     return path
         raise AppError("That picture is no longer there.", 404, "not_found")
 
+    def mark_minor(self, folder, picture_id):
+        """A marker beside the file: it shows someone who is or may be under 18. Never removed."""
+        write_bytes(folder / (picture_id + ".minor"), b"")
+
+    def is_marked(self, path):
+        return path.with_suffix(".minor").exists()
+
+    def input_name(self, path, name):
+        """What send() will call the file, known before anything is copied."""
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower() if isinstance(name, str) else "").strip("-")[:40]
+        return "storykit-%s-%s%s" % (slug or "picture", path.stem[:6], path.suffix)
+
     def send(self, path, input_dir, name):
         """Copy a picture into ComfyUI's input folder. Load Image only lists that folder itself, so no
         subfolder. The id in the name means a file is never replaced by a different picture."""
@@ -74,8 +86,7 @@ class Pictures:
         if folder is None or not folder.is_dir():
             raise AppError("ComfyUI's input folder was not found. Check it in Settings, under ComfyUI folders.",
                            409, "no_folder")
-        slug = re.sub(r"[^a-z0-9]+", "-", name.lower() if isinstance(name, str) else "").strip("-")[:40]
-        target = folder / ("storykit-%s-%s%s" % (slug or "picture", path.stem[:6], path.suffix))
+        target = folder / self.input_name(path, name)
         data, _ = read_picture(path)
         if not target.is_file() or target.stat().st_size != len(data):
             write_bytes(target, data)

@@ -29,6 +29,25 @@ export function hue(film, scene) {
   return index < 0 ? 210 : HUES[index % HUES.length];
 }
 
+export const promptOf = (row, want) => (row.prompts || {})[want] || { text: "", basis: "" };
+
+export function setPrompt(row, want, text, made) {
+  row.prompts = { ...row.prompts, [want]: { text, basis: made } };
+}
+
+// The picture an edit or a sheet starts from.
+export const reference = (row, want) => want === "sheet" ? row.picture : want === "fit" || want === "face" ? (origin(row) || {}).id || "" : "";
+
+// Which workflow makes this kind of picture.
+export const jobFor = (want) => want === "sheet" ? "sheet" : want === "main" ? "picture" : "edit";
+
+// A new version becomes the one in use.
+export function addVersion(row, version) {
+  row.pictures = [...(row.pictures || []), version];
+  if (version.kind === "sheet") row.sheet = version.id;
+  else usePicture(row, version.id);
+}
+
 // Every clip in order, with its scene and start time: {scene, clip, number, index, at}.
 export function timeline(film) {
   let at = 0;

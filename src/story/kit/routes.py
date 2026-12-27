@@ -2,7 +2,7 @@
 import re
 import time
 
-from . import gallery
+from . import gallery, make
 from .errors import AppError
 from .film import clean_person
 from .library import is_minor
@@ -156,6 +156,7 @@ def _check_face(person, wearer):
 def import_picture(context, match, body):
     """Copy a picture in: from ComfyUI's output folder, or from another film or character."""
     folder = _pictures(context, match["owner"], match["id"], body.get("token"), change=True)
+    minor = False
     if "gallery" in body:
         source = gallery.locate(context.settings.values()["output_dir"], body["gallery"])
     else:
@@ -163,9 +164,20 @@ def import_picture(context, match, body):
         if owner not in ("projects", "characters"):
             raise AppError("Unknown picture.")
         source = context.pictures.path(_pictures(context, owner, _need(body, "id")), _need(body, "picture"))
-        if owner == "characters" and "face_for" in body:
-            _check_face(context.library.load(body["id"]), body["face_for"])
-    return context.pictures.add(folder, read_picture(source)[0])
+        if owner == "characters":
+            person = context.library.load(body["id"])
+            if "face_for" in body:
+                _check_face(person, body["face_for"])
+            rows, minor = [person], is_minor(person)
+        else:
+            rows = context.projects.load(body["id"])["characters"]
+        minor = minor or context.pictures.is_marked(source) or any(
+            entry["id"] == body["picture"] and (is_minor(row) or make.shows_child(entry["prompt"]))
+            for row in rows for entry in row["pictures"])
+    added = context.pictures.add(folder, read_picture(source)[0])
+    if minor:  # the copy carries it on, so it can never start an adult's picture
+        context.pictures.mark_minor(folder, added["id"])
+    return added
 
 
 def send_picture(context, match, body):
@@ -182,12 +194,37 @@ def gallery_file(context, match, body):
     return _show(context, gallery.locate(context.settings.values()["output_dir"], match["picture"]), match)
 
 
+# ---- one-click pictures, with the user's own workflows ----
+
+def list_workflows(context, match, body):
+    return context.workflows.listing()
+
+
+def save_workflow(context, match, body):
+    return make.save_workflow(context, match["job"], body)
+
+
+def delete_workflow(context, match, body):
+    context.workflows.delete(match["job"])
+    return context.workflows.listing()
+
+
+def workflow_prompt(context, match, body):
+    return {"prompt": context.workflows.stored_prompt(match["job"])}
+
+
+def make_picture(context, match, body):
+    return make.make(context, body)
+
+
 TAKES_A_FILE = (upload_picture,)
+TAKES_A_WORKFLOW = (save_workflow, make_picture)
 
 
 _P = r"/api/projects/(?P<id>[0-9a-f]{16})"
 _C = r"/api/characters/(?P<id>[0-9a-f]{16})"
 _F = r"/api/(?P<owner>projects|characters)/(?P<id>[0-9a-f]{16})/pictures"
+_W = r"/api/workflows/(?P<job>picture|edit|sheet)"
 ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in (
     ("GET", r"/api/settings", get_settings),
     ("PUT", r"/api/settings", put_settings),
@@ -213,6 +250,11 @@ ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in
     ("POST", _F + r"/upload", upload_picture),
     ("GET", _F + r"/(?P<picture>[0-9a-f]{16})(?P<small>/small)?", get_picture),
     ("POST", _F + r"/(?P<picture>[0-9a-f]{16})/send", send_picture),
+    ("GET", r"/api/workflows", list_workflows),
+    ("PUT", _W, save_workflow),
+    ("DELETE", _W, delete_workflow),
+    ("GET", _W + r"/prompt", workflow_prompt),
+    ("POST", r"/api/make", make_picture),
     ("GET", r"/api/gallery/page/(?P<page>[0-9]{1,4})", list_gallery),
     ("GET", r"/api/gallery/(?P<picture>[0-9a-f]{2,8000})(?P<small>/small)?", gallery_file),
 )]

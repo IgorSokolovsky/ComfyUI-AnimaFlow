@@ -1,4 +1,4 @@
-"""Turn a user's API-format workflow into a test run of the fixed prompts. Pure, no ComfyUI."""
+"""Turn a user's API-format workflow into a run with our text, size and picture. Pure, no ComfyUI."""
 from __future__ import annotations
 
 import copy
@@ -16,8 +16,20 @@ SEGMENT_FRAMES = 96
 _PROJECT_NAME = re.compile(r"[a-z0-9_-]{1,40}")
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}\.png")
 _TEXT_KEYS = ("text", "prompt")
+# Prompt boxes of other encoders (SDXL, Flux, Lumina). They are only ever emptied.
+_OTHER_TEXT_KEYS = ("text_g", "text_l", "clip_l", "t5xxl", "user_prompt")
+# Inputs that never carry conditioning, so no prompt box of the positive side is behind them.
+_NOT_CONDITIONING = ("clip", "model", "vae", "image", "pixels", "latent", "samples", "mask", "control_net",
+                     "width", "height", "noise", "sampler", "sigmas", "seed")
+_EMPTIED = "The other prompt boxes of this workflow were emptied."
 _SEED_KEYS = ("seed", "noise_seed")
 _EDITOR_LINKS = ("prompt_override", "image", "audio", "video", "collector")
+IMAGE_JOBS = ("edit", "sheet")
+_NO_PICTURE = (
+    "This workflow has no picture to start from. If its Load Image node is bypassed, "
+    "switch it on and save the workflow again."
+)
+_NO_TEXT = "No text box was found behind the sampler of the picture workflow."
 
 
 class FillError(Exception):
@@ -159,40 +171,241 @@ def _set_seeds(prompt, node_ids, seed):
     return count
 
 
-def fill_picture(prompt, seed):
-    """Return (new_prompt, notes) that makes the test picture and saves it."""
-    prompt = _checked_copy(prompt)
-    notes = []
-    source, slot = _final_image(prompt, notes)
-    kept = _ancestors(prompt, source)
+def _positive_side(prompt, start):
+    """Every node the positive conditioning is made from."""
+    queue, seen = [start], {start}
+    while queue:
+        inputs = prompt[queue.pop()]["inputs"]
+        for key, value in inputs.items():
+            name = key.lower()
+            if (key in _TEXT_KEYS or key in _OTHER_TEXT_KEYS or name.startswith(_NOT_CONDITIONING)
+                    or "neg" in name or "uncond" in name):
+                continue
+            source = _source(prompt, value)
+            if source is not None and source not in seen:
+                seen.add(source)
+                queue.append(source)
+    return seen
 
+
+def _write_text(prompt, kept, text, notes):
+    """The first encoder behind each positive input gets the text, every other one on the positive
+    side is emptied. Returns how many got the text."""
+    starts, positive = {}, {}
+    for node_id in prompt:
+        if node_id in kept:
+            start = _positive_start(prompt, node_id)
+            if start is not None:
+                starts[node_id] = start
+                positive[node_id] = _positive_side(prompt, start)
+    inside = set().union(*positive.values()) if positive else set()
     encoders = set()
-    for node_id in kept:
-        start = _positive_start(prompt, node_id)
-        if start is None:
+    for node_id, start in starts.items():
+        if node_id in inside:  # a step of the conditioning itself, such as ControlNet
             continue
         encoder = _find_encoder(prompt, start)
         if encoder is not None:
             encoders.add(encoder)
         elif _is_sampler(prompt[node_id]):
-            raise FillError("No text box was found behind the sampler of the picture workflow.")
-    for encoder in encoders:
-        inputs = prompt[encoder]["inputs"]
-        for key in _TEXT_KEYS:
-            if key in inputs:
-                inputs[key] = PICTURE_PROMPT
+            raise FillError(_NO_TEXT)
+    emptied = False
+    for node_id in inside | encoders:
+        inputs = prompt[node_id]["inputs"]
+        for key in _TEXT_KEYS + _OTHER_TEXT_KEYS:
+            value = inputs.get(key)
+            if not isinstance(value, str) and not _is_link(value):
+                continue
+            ours = node_id in encoders and key in _TEXT_KEYS
+            emptied = emptied or (not ours and value != "")
+            inputs[key] = text if ours else ""
+    if emptied:
+        notes.append(_EMPTIED)
+    return len(encoders)
 
+
+def _finish(prompt, kept, source, slot, seed, prefix, notes):
+    """Set the seeds, drop what the final image does not need and save it."""
     seeds = _set_seeds(prompt, kept, seed)
     # Replaced links can leave helper nodes that nothing uses any more.
     kept = _ancestors(prompt, source)
     result = {i: n for i, n in prompt.items() if i in kept}
     result[_new_id(prompt)] = {
         "class_type": "SaveImage",
-        "inputs": {"images": [source, slot], "filename_prefix": SAVE_PREFIX},
+        "inputs": {"images": [source, slot], "filename_prefix": prefix},
         "_meta": {"title": "Story Studio save"},
     }
     notes.append(f"Kept {len(kept)} of {len(prompt)} nodes, set {seeds} seed(s).")
     return result, notes
+
+
+def fill_picture(prompt, seed):
+    """Return (new_prompt, notes) that makes the test picture and saves it."""
+    prompt = _checked_copy(prompt)
+    notes = []
+    source, slot = _final_image(prompt, notes)
+    kept = _ancestors(prompt, source)
+    _write_text(prompt, kept, PICTURE_PROMPT, notes)
+    return _finish(prompt, kept, source, slot, seed, SAVE_PREFIX, notes)
+
+
+def _nearest_first(prompt, start):
+    queue, seen = [start], {start}
+    while queue:
+        current = queue.pop(0)
+        yield current
+        for value in prompt[current]["inputs"].values():
+            source = _source(prompt, value)
+            if source is not None and source not in seen:
+                seen.add(source)
+                queue.append(source)
+
+
+def _samplers(prompt, kept):
+    """The kept samplers, the first stage first."""
+    found = [i for i in prompt if i in kept and _is_sampler(prompt[i])]
+    return sorted(found, key=lambda i: len(_ancestors(prompt, i)))
+
+
+def _positive_int(value):
+    return type(value) is int and value > 0
+
+
+def _side(prompt, node_id, name, passed):
+    """The number behind a width or height input, following links. Nodes passed go into `passed`."""
+    value, seen = prompt[node_id]["inputs"].get(name), set()
+    while True:
+        source = _source(prompt, value)
+        if source is None or source in seen:
+            return value if _positive_int(value) else None
+        seen.add(source)
+        passed.append(source)
+        value = prompt[source]["inputs"].get(name)
+
+
+def _megapixel_area(prompt, node_ids):
+    for node_id in node_ids:
+        for name, value in prompt[node_id]["inputs"].items():
+            if "megapixel" in name.lower() and type(value) in (int, float) and 0 < value <= 64:
+                return value * 1024 * 1024
+    return None
+
+
+def _state_area(prompt, node_ids):
+    """The pixels of a size picker that keeps "w" and "h" in one of its inputs."""
+    for node_id in node_ids:
+        for value in prompt[node_id]["inputs"].values():
+            if isinstance(value, str) and value.lstrip().startswith("{"):
+                try:
+                    value = json.loads(value)
+                except (ValueError, RecursionError):
+                    continue
+            if isinstance(value, dict) and _positive_int(value.get("w")) and _positive_int(value.get("h")):
+                return value["w"] * value["h"]
+    return None
+
+
+def _shaped(area, aspect, notes):
+    """A width and height of this shape with about this many pixels, 1 megapixel when unknown."""
+    if area is None:
+        area = 1024 * 1024
+        notes.append("The workflow's picture size could not be read, so 1 megapixel is used.")
+    across, down = aspect
+    return {
+        name: max(32, int(side ** 0.5 / 32 + 0.5) * 32)
+        for name, side in (("width", area * across / down), ("height", area * down / across))
+    }
+
+
+def _empty_latent_creator(prompt, latent):
+    """The node at the start of the latent chain when it only makes an empty latent, else None."""
+    for node_id in _ancestors(prompt, latent):
+        kind = prompt[node_id]["class_type"]
+        if "LoadImage" in kind or ("VAE" in kind and "Encode" in kind):
+            return None  # an encoded picture: its size is the picture's
+    seen = set()
+    while latent not in seen:
+        seen.add(latent)
+        links = {k: _source(prompt, v) for k, v in prompt[latent]["inputs"].items()}
+        links = {k: v for k, v in links.items() if v is not None}
+        if not links:
+            return latent
+        onward = [v for k, v in links.items() if "latent" in k.lower() or k == "samples"]
+        if not onward:
+            break
+        latent = onward[0]
+    return None
+
+
+def _set_size(prompt, kept, aspect, notes):
+    """Give the picture the wanted shape, keeping the workflow's own number of pixels."""
+    for sampler in _samplers(prompt, kept):
+        sampled = prompt[sampler]["inputs"]
+        key = next((k for k in ("latent_image", "latent") if _source(prompt, sampled.get(k))), None)
+        if key is None:
+            continue
+        latent = _source(prompt, sampled[key])
+        for node_id in _nearest_first(prompt, latent):
+            inputs = prompt[node_id]["inputs"]
+            if "width" in inputs and "height" in inputs:
+                passed = []
+                width = _side(prompt, node_id, "width", passed)
+                height = _side(prompt, node_id, "height", passed)
+                if width and height:
+                    area = width * height
+                else:
+                    area = _megapixel_area(prompt, passed) or _state_area(prompt, passed)
+                inputs.update(_shaped(area, aspect, notes))
+                return
+        creator = _empty_latent_creator(prompt, latent)
+        if creator is not None:  # a size picker that makes the latent itself cannot be told a shape
+            new_id = _new_id(prompt)
+            size = _shaped(_state_area(prompt, [creator]), aspect, notes)
+            prompt[new_id] = {
+                "class_type": "EmptySD3LatentImage",
+                "inputs": dict(size, batch_size=1),
+                "_meta": {"title": "Story Studio size"},
+            }
+            sampled[key] = [new_id, 0]
+            notes.append("The workflow's size picker was replaced by an empty picture of the wanted shape.")
+            return
+    notes.append("No width and height were found, so the workflow's own picture size is used.")
+
+
+def _set_image(prompt, kept, image_name, notes):
+    loaders = [
+        i for i, n in prompt.items()
+        if i in kept and "LoadImage" in n["class_type"] and n["class_type"] != "LoadImageMask"
+        and isinstance(n["inputs"].get("image"), str)
+    ]
+    if not loaders:
+        raise FillError(_NO_PICTURE)
+    chosen = loaders[0]
+    if len(loaders) > 1:
+        starts = [_positive_start(prompt, i) for i in _samplers(prompt, kept)]
+        feeding = [
+            i for start in starts if start is not None
+            for i in _nearest_first(prompt, start) if i in loaders
+        ]
+        chosen = feeding[0] if feeding else chosen
+        notes.append(
+            f"{len(loaders)} Load Image nodes: the picture goes into node {chosen}, "
+            "the others are left as they are."
+        )
+    prompt[chosen]["inputs"]["image"] = image_name
+
+
+def fill_job(prompt, job, text, seed, size, image_name, prefix):
+    """Return (new_prompt, notes) for one picture, edit or sheet. size is the shape as (across, down)."""
+    prompt = _checked_copy(prompt)
+    notes = []
+    source, slot = _final_image(prompt, notes)
+    if not _write_text(prompt, _ancestors(prompt, source), text, notes):
+        raise FillError(_NO_TEXT)
+    _set_size(prompt, _ancestors(prompt, source), size, notes)
+    kept = _ancestors(prompt, source)
+    if job in IMAGE_JOBS:
+        _set_image(prompt, kept, image_name, notes)
+    return _finish(prompt, kept, source, slot, seed, prefix, notes)
 
 
 def _stable_id(*parts):

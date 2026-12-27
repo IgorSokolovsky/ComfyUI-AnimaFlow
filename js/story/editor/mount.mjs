@@ -11,6 +11,7 @@ import { buildEditor, openWanted, pauseEditor, startEditor, stopEditor } from ".
 import { host } from "./host.mjs";
 import { createOwnership } from "./ownership.mjs";
 import { S, draw } from "./store.mjs";
+import { connectComfy } from "./runner.mjs";
 import { clampSize, DEFAULT_H, DEFAULT_W, MIN_H } from "./sizing.mjs";
 
 const SHEETS = ["base", "layout", "parts", "timeline", "overlays"];
@@ -19,6 +20,7 @@ let queue = Promise.resolve();
 let releaseWheel = () => {};
 
 connect(api);
+connectComfy({ api, app, LiteGraph: () => window.LiteGraph });
 const chain = (work) => { queue = queue.then(work).catch((error) => console.error("[AnimaFlow Story]", error)); };
 const tick = () => new Promise((resolve) => { setTimeout(resolve); });
 const wanted = (node) => String(node.properties?.story_film || "");

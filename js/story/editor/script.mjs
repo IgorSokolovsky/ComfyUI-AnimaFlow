@@ -5,6 +5,9 @@ import { S, clips, draw, edit, filmUrl, onDraw, select } from "./store.mjs";
 import { addCharacter } from "./people.mjs";
 import { scaleOf } from "./geometry.mjs";
 import { itemNote } from "./summaries.mjs";
+import { keyOf, stateOf } from "./make.mjs";
+import { bar as jobBar } from "./makeview.mjs";
+import { setupPanel } from "./setup.mjs";
 
 let marked = "";
 
@@ -70,9 +73,13 @@ function tile(kind, row) {
   const person = kind === "characters";
   const note = itemNote(kind, row);
   const name = (row.name || "No name yet") + (row.age && row.age.trim() ? ", " + row.age : "");
+  const jobs = [false, true].map((sheet) => keyOf({ film: S.id, id: row.id, sheet })).map((key) => [key, stateOf(key)]).filter(([, state]) => state);
+  const [key, state] = jobs.find(([, found]) => !found.waiting) || jobs[0] || [];
   return el("li", {}, el("button", { type: "button", className: "tile", title: row.look, on: { click: () => openItem(kind, row.id) } },
     el("span", { className: "pic" + (person ? " tall" : "") + (row.picture ? "" : " need") }, row.picture ? image(pictureUrl(filmUrl(), row.picture)) : null),
-    el("b", { textContent: name }), note ? el("small", { className: note.look ? "look" : "soft", textContent: note.text }) : null));
+    state ? jobBar(key, state) : null,
+    el("b", { textContent: name }), state ? el("small", { className: "fine", textContent: state.waiting ? "Waiting" : "Making" })
+      : note ? el("small", { className: note.look ? "look" : "soft", textContent: note.text }) : null));
 }
 
 function library() {
@@ -88,7 +95,8 @@ function paint() {
   side.dataset.tab = S.tab;
   const tab = (id, name) => el("button", { type: "button", textContent: name, attrs: { "aria-pressed": String(S.tab === id) }, on: { click: () => { S.tab = id; draw(); } } });
   const focused = document.activeElement && side.contains(document.activeElement) ? document.activeElement.textContent : null;
-  side.replaceChildren(el("div", { className: "tabs" }, tab("script", "Script"), tab("library", "Cast & places")), ...(S.tab === "script" ? script() : library()));
+  const content = S.tab === "setup" ? [setupPanel()] : S.tab === "script" ? script() : library();
+  side.replaceChildren(el("div", { className: "tabs" }, tab("script", "Script"), tab("library", "Cast & places"), tab("setup", "Setup")), ...content);
   side.scrollTop = top;
   if (focused !== null) {
     const same = Array.from(side.querySelectorAll("button, summary")).find((node) => node.textContent === focused);

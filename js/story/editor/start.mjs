@@ -113,7 +113,7 @@ function paint() {
     $("right").replaceChildren(el("div", { className: "stack how" }, el("h2", { textContent: "How it works" }), el("ol", { className: "stack" },
       el("li", { textContent: "Write your idea. The writer creates the story, the people and every clip." }),
       el("li", { textContent: "Watch it as a sketch and say what should change." }),
-      el("li", { textContent: "Make the pictures of the people and places in ComfyUI, and choose them here." }),
+      el("li", { textContent: "Make the pictures of the people and places with one click." }),
       el("li", { textContent: "Get a video prompt for every clip, ready to paste into ComfyUI." }))));
     delete $("right").dataset.key;
   }
