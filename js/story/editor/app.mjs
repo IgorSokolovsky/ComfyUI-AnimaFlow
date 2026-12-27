@@ -21,6 +21,8 @@ import { filmBusy, stopAll, stopFilm } from "./make.mjs";
 import { closeMenu, menuShown, watchSetup } from "./setup.mjs";
 import { chooseWorkflow, loadWorkflows } from "./workflows.mjs";
 import { onCapture } from "../run.mjs";
+import { T } from "./takes.mjs";
+import { initWork } from "./work.mjs";
 
 let opening = 0;
 let guideSeen = true;
@@ -29,7 +31,7 @@ let unwatch = [];
 
 async function leave() {
   if (S.work && !await ask("The writer is still working. Leave and lose the part it is writing now?", "Leave")) return false;
-  if (filmBusy(S.id) && !await ask("Pictures are still being made. Leave and stop them?", "Stop and leave")) return false;
+  if (filmBusy(S.id) && !await ask("Pictures or clips are still being made. Leave and stop them?", "Stop and leave")) return false;
   if (dirty() && !S.readOnly) await save();
   if (dirty() && !await ask("This film has unsaved changes. Leave and lose them?", "Leave without saving")) return false;
   if (S.id) stopFilm(S.id);
@@ -89,6 +91,7 @@ function onKey(event) {
   event.preventDefault();
   if (action === "close-guide") return endGuide();
   if (action === "leave-full") {
+    if (S.playing) setPlaying(false);
     if (menuShown()) return; // Escape closed the menu
     leaveFull();
     return draw();
@@ -107,16 +110,18 @@ const area = (tag, id, className, label, ...children) => part(tag, id, className
 function page() {
   const play = el("button", { type: "button", id: "play", className: "play", attrs: { "aria-label": "Play" } });
   const stage = part("div", "stage", "stage", {},
-    el("div", { className: "frame" }, part("div", "screen", "screen", { hidden: true }), part("div", "caption", "caption", { hidden: true })),
+    el("div", { className: "frame" }, part("div", "screen", "screen", { hidden: true }), part("div", "videos", "videos", { hidden: true }), part("div", "tag", "tag", { hidden: true }),
+      part("div", "caption", "caption", { hidden: true }), part("div", "making", "overlay", { hidden: true })),
     part("div", "begin", "start", { hidden: true }));
   const transport = part("div", "transport", "transport", { hidden: true }, part("div", "keys", "keys", {}, play),
     el("span", { className: "clock" }, part("b", "now", "", { textContent: "0:00" }), part("span", "length")),
-    el("input", { type: "range", id: "scrub", min: 0, step: 0.1, attrs: { "aria-label": "Position in the film" } }));
+    el("input", { type: "range", id: "scrub", min: 0, step: 0.1, attrs: { "aria-label": "Position in the film" } }),
+    part("div", "mode", "seg", { attrs: { role: "group", "aria-label": "What the player shows" } }));
   return el("div", { className: "wtn wtn-studio editor", attrs: { tabindex: "-1" } },
     part("header", "bar", "bar"),
     el("div", { className: "messages" }, part("div", "notice", "message", { hidden: true, attrs: { role: "alert" } }), part("div", "problem", "message", { hidden: true, attrs: { role: "status" } })),
     el("div", { className: "desk" }, area("section", "left", "side", "Script and cast"),
-      el("div", { className: "centre" }, stage, transport, area("section", "ask", "ask", "Talk to the writer")),
+      el("div", { className: "centre" }, stage, transport, area("section", "work", "work", "Takes"), area("section", "ask", "ask", "Talk to the writer")),
       area("section", "right", "side", "Clip")),
     area("section", "time", "time", "Timeline"),
     part("div", "steps", "steps"),
@@ -136,6 +141,7 @@ export function buildEditor() {
   onDraw("steps", paintSteps);
   initStart(openFilm);
   initPlayer();
+  initWork();
   initAskBox();
   initScript();
   initDetails();
@@ -154,12 +160,15 @@ export function startEditor(keep) {
   watchGuide();
   watchTimelineWheel(host.root);
   listen(document, "fullscreenchange", () => {
-    if (host.full && document.fullscreenElement !== host.root) { leaveFull(); draw(); }
+    if (host.full && document.fullscreenElement !== host.root) {
+      if (S.playing) setPlaying(false);
+      leaveFull();
+      draw();
+    }
     aim();
   });
-  unwatch = [watchSetup(), onCapture((kind, found) => {
-    if (kind !== "video") chooseWorkflow(kind, { source: "stored", name: found.name, ready: found.output });
-  })];
+  listen(document, "visibilitychange", () => { if (document.hidden && S.playing) setPlaying(false); });
+  unwatch = [watchSetup(), onCapture((kind, found) => chooseWorkflow(kind, { source: "stored", name: found.name, ready: found.output }))];
 }
 
 export async function openWanted(id) {
@@ -195,6 +204,8 @@ export function pauseEditor() {
   stopAll();
   stopTrim();
   if (S.playing) setPlaying(false);
+  host.hush?.();
+  T.film = null; // the takes are listed again when the editor comes back
   S.work = null;
   S.item = null;
   hideGuide();

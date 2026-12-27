@@ -37,6 +37,22 @@ export async function release() {
   }
 }
 
+// Removes or activates one take in EasyMedia's project. Only the projects Story Studio makes are touched.
+export async function projectVideo(method, target) {
+  const action = method === "DELETE" ? "remove an old take" : "select the take to carry on from";
+  const fail = (why) => new StudioError("EasyMedia could not " + action + ": " + why + " Nothing was queued.");
+  if (!String(target.project_name).startsWith("story-")) throw fail("that project was not made by Story Studio.");
+  let response;
+  try {
+    response = await comfy.api.fetchApi("/easy-media/project/video", { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(target) });
+  } catch {
+    throw fail("it did not answer.");
+  }
+  if (response.ok) return;
+  const data = await response.json().catch(() => ({}));
+  throw fail(data.error || data.message || "it answered " + response.status + ". Check that ComfyUI-Easy-Media is installed and up to date.");
+}
+
 // Queues one run. Returns {id, done, cancel}; done resolves to {state: "success" | "error" | "interrupted", error}.
 export async function launch(key, output, workflow, onProgress) {
   const { api } = comfy;

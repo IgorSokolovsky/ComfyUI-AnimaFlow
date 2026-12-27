@@ -7,16 +7,19 @@ import { launch, outputs, release, tracker } from "./runner.mjs";
 import { S, draw, edit, save } from "./store.mjs";
 import { runStep } from "./writer.mjs";
 import { resolve } from "./workflows.mjs";
+import { runClip } from "./clipjob.mjs";
+import { carriedOn } from "./takes.mjs";
 import { progressText, randomSeed } from "../run.mjs";
 
-export const M = { jobs: [], failed: new Map(), made: 0, failures: [], result: "", tick: () => {} };
+export const M = { jobs: [], failed: new Map(), made: 0, clips: 0, failures: [], result: "", tick: () => {} };
 export const watchers = new Set();
 export const library = { view: null }; // set by the My characters window while it is open
 
 // Failures that every later job would meet too.
-const REPEATS = ["no_key", "no_model", "no_workflow"];
+const REPEATS = ["no_key", "no_model"];
+const isClip = (job) => job.kind === "clip";
 
-export const keyOf = ({ film, id, sheet }) => (film || "mine") + ":" + id + ":" + (sheet ? "sheet" : "picture");
+export const keyOf = ({ film, kind, id, sheet }) => (film || "mine") + ":" + id + ":" + (kind === "clip" ? "clip" : sheet ? "sheet" : "picture");
 export const busy = () => M.jobs.length > 0;
 export const filmBusy = (film) => M.jobs.some((job) => job.film === film);
 
@@ -28,6 +31,7 @@ export function stateOf(key) {
 }
 
 export function labelOf({ kind, name, sheet }) {
+  if (kind === "clip") return name;
   if (sheet) return name + "'s character sheet";
   return kind === "characters" ? name + "'s portrait" : "the picture of " + name;
 }
@@ -59,8 +63,9 @@ function changed() {
   for (const fn of watchers) fn();
 }
 
-const summary = () => [M.made + (M.made === 1 ? " picture made." : " pictures made."),
-  M.failures.length ? M.failures.length + " failed: " + M.failures.map(({ name, reason }) => name + ", " + reason).join("; ") : ""].join(" ").trim();
+const count = (number, what) => number + " " + what + (number === 1 ? "" : "s") + " made.";
+const summary = () => [M.made || !M.clips ? count(M.made, "picture") : "", M.clips ? count(M.clips, "clip") : "",
+  M.failures.length ? M.failures.length + " failed: " + M.failures.map(({ name, reason }) => name + ", " + reason).join("; ") : ""].filter(Boolean).join(" ");
 
 let loop = null;
 
@@ -71,7 +76,7 @@ async function pump() {
     const job = M.jobs[0];
     changed();
     try {
-      if (await run(job) && loop === mine) M.made += 1;
+      if (await run(job) && loop === mine) M[isClip(job) ? "clips" : "made"] += 1;
     } catch (error) {
       if (loop !== mine) return;
       fail(job, error);
@@ -90,18 +95,27 @@ function fail(job, error) {
   M.failed.set(keyOf(job), { reason: error.message, blocked: error.blocked || null });
   M.failures.push({ name: job.name, reason });
   // A sheet cannot be made without its portrait.
-  if (!job.sheet && job.film === S.id && !byId(S.film?.[job.kind] || [], job.id)?.picture) M.jobs = M.jobs.filter((other) => !(other !== job && other.sheet && other.id === job.id && other.film === job.film));
-  // A fixed block on a film job comes from text that every job of the film sends.
-  if (REPEATS.includes(error.code) || (job.film && error.blocked?.step === "fixed")) {
-    M.jobs = [job];
-    M.result = "Stopped: " + reason + (M.made ? " " + M.made + " made before that." : "");
+  if (!isClip(job) && !job.sheet && job.film === S.id && !byId(S.film?.[job.kind] || [], job.id)?.picture) M.jobs = M.jobs.filter((other) => !(other !== job && other.sheet && other.id === job.id && other.film === job.film));
+  // Clips that carry on from a failed one have nothing to start from.
+  if (isClip(job) && job.film === S.id) {
+    const after = new Set(carriedOn(S.film, job.id));
+    M.jobs = M.jobs.filter((other) => !(isClip(other) && other.film === job.film && after.has(other.id)));
   }
+  // A fixed block on a film job comes from text that every job of the film sends.
+  const all = REPEATS.includes(error.code) || (job.film && error.blocked?.step === "fixed");
+  // A missing or unfit workflow stops only the jobs that would use it.
+  const workflow = error.code === "no_workflow" || (isClip(job) && error.code === "bad_workflow");
+  if (!all && !workflow) return;
+  M.jobs = M.jobs.filter((other) => other === job || (!all && isClip(other) !== isClip(job)));
+  if (M.jobs.length === 1) M.result = "Stopped: " + reason + before();
 }
+
+const before = () => M.made + M.clips ? " " + (M.made + M.clips) + " made before that." : "";
 
 export function enqueue(specs) {
   const fresh = specs.filter((spec, at) => !M.jobs.some((job) => keyOf(job) === keyOf(spec)) && specs.findIndex((other) => keyOf(other) === keyOf(spec)) === at);
   if (!fresh.length) return;
-  if (!M.jobs.length) Object.assign(M, { made: 0, failures: [] });
+  if (!M.jobs.length) Object.assign(M, { made: 0, clips: 0, failures: [] });
   M.result = "";
   for (const spec of fresh) M.failed.delete(keyOf(spec));
   M.jobs.push(...fresh.map((spec) => ({ ...spec, cancel: false, progress: null, text: "Preparing", phase: "Preparing", run: null })));
@@ -119,7 +133,7 @@ export function stopAll(line = "Stopped.") {
   loop = null;
   for (const job of M.jobs) drop(job);
   M.jobs = [];
-  M.result = M.made ? line + " " + M.made + " made before that." : line;
+  M.result = line + before();
   changed();
 }
 
@@ -192,6 +206,11 @@ async function writePrompt(job, target, want) {
 // True when a picture was added. A cancelled job just ends.
 async function run(job) {
   const stopped = () => job.cancel || Boolean(job.film && S.id !== job.film);
+  const progress = (value, max) => {
+    Object.assign(job, { phase: "Making", text: "Making", progress: { value, max } });
+    M.tick();
+  };
+  if (isClip(job)) return runClip(job, { phase: (name, text) => phase(job, name, text), stopped, progress, blocked });
   let target = await targetOf(job);
   const want = job.sheet ? "sheet" : job.film ? making(target.row()) : "main";
   const kind = jobFor(want);
@@ -219,10 +238,7 @@ async function run(job) {
     if (stopped()) return false;
   }
   phase(job, "Making", "Waiting for ComfyUI");
-  job.run = await launch(graph.key, made.prompt, graph.workflow, (value, max) => {
-    Object.assign(job, { text: "Making", progress: { value, max } });
-    M.tick();
-  });
+  job.run = await launch(graph.key, made.prompt, graph.workflow, progress);
   if (stopped()) {
     job.run.cancel();
     return false;

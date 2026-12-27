@@ -114,7 +114,7 @@ function paint() {
       el("li", { textContent: "Write your idea. The writer creates the story, the people and every clip." }),
       el("li", { textContent: "Watch it as a sketch and say what should change." }),
       el("li", { textContent: "Make the pictures of the people and places with one click." }),
-      el("li", { textContent: "Get a video prompt for every clip, ready to paste into ComfyUI." }))));
+      el("li", { textContent: "Make each clip with one click, watch it and approve it." }))));
     delete $("right").dataset.key;
   }
   const busy = starting || Boolean(S.work);

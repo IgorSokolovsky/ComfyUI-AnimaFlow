@@ -171,6 +171,7 @@ function lockLost() {
 }
 
 export function close() {
+  host.hush?.(); // no take may keep sounding while another film loads
   clearTimeout(timer);
   clearTimeout(later);
   const released = lock ? lock.release() : Promise.resolve();

@@ -4,10 +4,55 @@ import { CAMERAS, FRAMINGS, byId, clipAt, clock, hue, pictureUrl, shotAt, total,
 import { S, clips, draw, filmUrl, onDraw, select, selected } from "./store.mjs";
 import { follow } from "./timeline.mjs";
 import { markLine } from "./script.mjs";
+import { host } from "./host.mjs";
+import { keyOf, stateOf } from "./make.mjs";
+import { clipSpec, shownTake, videoUrl } from "./takes.mjs";
+import { createVideos } from "./video.mjs";
+import { progressBlock } from "./makeview.mjs";
 
 const nameIn = (options, id) => options.find(([key]) => key === id)[1];
 let shown = "";
 let last = 0;
+let videos = null;
+let making = "";
+const VIEW = "wtn-story-player";
+
+function view() {
+  try { return localStorage.getItem(VIEW) === "sketch" ? "sketch" : "video"; } catch { return "video"; }
+}
+let mode = null;
+
+function setMode(next) {
+  mode = next;
+  try { localStorage.setItem(VIEW, next); } catch { /* remembered until reload */ }
+  draw();
+}
+
+// The take of the clip under the playhead plays over its sketch.
+function playTake(entry) {
+  const take = !S.item && mode === "video" && entry ? shownTake(entry.clip) : null;
+  show($("videos"), Boolean(take));
+  if (take) videos.show(videoUrl(take), Math.max(0, S.time - entry.at), S.playing);
+  else videos.hush();
+  if (take && S.playing) {
+    const all = clips();
+    const next = all[all.findIndex((other) => other.clip.id === entry.clip.id) + 1];
+    const coming = next && shownTake(next.clip);
+    if (coming) videos.preload(videoUrl(coming));
+  }
+  // The sketch card names the clip itself, so only a take needs the tag.
+  const tag = take ? "Scene " + entry.number + ", clip " + (entry.index + 1) + ". Take " + take.n + (take.id === entry.clip.approved ? ", approved" : "") : "";
+  if ($("tag").textContent !== tag) $("tag").textContent = tag;
+  show($("tag"), Boolean(tag));
+  const key = entry && !S.item && !S.playing ? keyOf(clipSpec(S.id, entry)) : "";
+  const job = key ? stateOf(key) : null;
+  const next = job ? key + job.waiting : "";
+  show($("making"), Boolean(job));
+  if (next !== making) {
+    making = next;
+    $("making").replaceChildren(...(job ? [progressBlock(key, job)] : []));
+  }
+}
 
 function card(entry, { index: cut, shot }) {
   const { scene, clip, number, index } = entry;
@@ -57,6 +102,7 @@ function frame() {
   const line = entry && !S.item && now.shot.line;
   const progress = entry ? (S.time - entry.at - now.at) / now.seconds : 0;
   const speaker = line && byId(S.film.characters, line.who);
+  playTake(entry);
   const speaking = Boolean(line && line.text.trim()) && (!S.playing || (progress > 0.08 && progress < 0.94));
   const caption = speaking ? (speaker ? speaker.name + ": " : "") + line.text : "";
   if ($("caption").textContent !== caption) $("caption").textContent = caption;
@@ -83,6 +129,7 @@ export function setPlaying(on) {
 
 function tick(now) {
   if (!S.playing || !S.film) return;
+  if (!host.root.offsetWidth) return setPlaying(false); // the node is collapsed or hidden
   // After a background tab the clock may jump; never skip more than a moment.
   S.time += Math.min(0.25, Math.max(0, (now - last) / 1000));
   last = now;
@@ -128,18 +175,27 @@ function paint() {
   show($("caption"), ready);
   if (!ready) {
     shown = "";
+    videos.hush();
+    for (const name of ["videos", "tag", "making"]) show($(name), false);
     return;
   }
+  for (const node of $("mode").querySelectorAll("button")) node.setAttribute("aria-pressed", String(node.dataset.mode === mode));
   const length = total(clips());
   $("play").replaceChildren(icon(S.playing ? "pause" : "play"));
   $("play").setAttribute("aria-label", S.playing ? "Pause" : "Play");
-  for (const control of $("transport").querySelectorAll("button, input")) control.disabled = !length;
+  for (const control of $("transport").querySelectorAll(".keys button, input")) control.disabled = !length;
   $("scrub").max = length;
   $("length").textContent = " / " + clock(length);
   frame();
 }
 
 export function initPlayer() {
+  mode = view();
+  making = "";
+  videos = createVideos();
+  host.hush = videos.hush;
+  $("videos").append(...videos.elements);
+  $("mode").append(...[["sketch", "Sketch"], ["video", "Video"]].map(([id, name]) => el("button", { type: "button", textContent: name, attrs: { "data-mode": id }, on: { click: () => setMode(id) } })));
   $("keys").prepend(iconButton("previous", "Previous clip", () => step(-1)));
   $("keys").append(iconButton("next", "Next clip", () => step(1)));
   $("play").addEventListener("click", () => setPlaying(!S.playing));

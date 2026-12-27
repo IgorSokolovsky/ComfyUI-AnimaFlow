@@ -128,6 +128,16 @@ export function requestChange(request) {
   });
 }
 
+export function applyVideoPrompt(film, id, result) {
+  const scene = film.scenes.find((candidate) => candidate.clips.some((clip) => clip.id === id));
+  if (!scene) return;
+  const clip = byId(scene.clips, id);
+  clip.prompt = result.prompt;
+  clip.end = clip.end || result.end;
+  scene.layout = scene.layout || result.layout;
+  film.music = film.music || result.music;
+}
+
 // Writes the video prompts of these clips in order, because each one starts where the last one ends.
 export function writePrompts(ids, request = "") {
   const find = (film, id) => film.scenes.flatMap((scene) => scene.clips.map((clip) => ({ scene, clip }))).find(({ clip }) => clip.id === id);
@@ -151,13 +161,7 @@ export function writePrompts(ids, request = "") {
         S.said = { text: "The prompt changed while I was working, so I left it as it is.", bad: true };
         return;
       }
-      edit((film) => {
-        const { scene, clip } = find(film, id);
-        clip.prompt = result.prompt;
-        clip.end = clip.end || result.end;
-        scene.layout = scene.layout || result.layout;
-        film.music = film.music || result.music;
-      }, { together: batch });
+      edit((film) => applyVideoPrompt(film, id, result), { together: batch });
       await save();
       if (!current()) return;
     }

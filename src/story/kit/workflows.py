@@ -9,7 +9,7 @@ from .errors import AppError
 from .storage import CorruptFile, read_json, write_json
 
 SCHEMA_VERSION = 1
-JOBS = ("picture", "edit", "sheet")
+JOBS = ("picture", "edit", "sheet", "video")
 SOURCES = ("saved", "stored")
 MAX_PROMPT_BYTES = 2 * 1024 * 1024
 _SHOWN = ("source", "name", "path", "at")
@@ -54,7 +54,8 @@ class Workflows:
     def entry(self, job):
         entry = self._stored().get(job)
         if entry is None:
-            names = {"picture": "new pictures", "edit": "changing pictures", "sheet": "character sheets"}
+            names = {"picture": "new pictures", "edit": "changing pictures", "sheet": "character sheets",
+                     "video": "video clips"}
             raise AppError("No workflow is chosen for %s. Choose one first." % names[job], 400, "no_workflow")
         return entry
 

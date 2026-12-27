@@ -70,7 +70,7 @@ export function shots(clip) {
 export const shotAt = (entry, time) => shots(entry.clip).findLast((shot) => time >= entry.at + shot.at - 0.001) || shots(entry.clip)[0];
 export const restingTime = (entry) => entry.at + shots(entry.clip)[0].seconds * 0.3; // where a selected clip is shown
 
-export const newClip = () => ({ id: newId(), what: "", line: null, framing: "medium", camera: "still", who: [], objects: [], seconds: 6, cuts: [], continues: false, end: "", prompt: { text: "", format: "six_section", basis: "", refs: [] } });
+export const newClip = () => ({ id: newId(), what: "", line: null, framing: "medium", camera: "still", who: [], objects: [], seconds: 6, cuts: [], continues: false, end: "", approved: "", prompt: { text: "", format: "six_section", basis: "", refs: [] } });
 
 // A new length. The cuts keep their times, unless the last shot would become too short.
 // from: the length and cuts to start from, so dragging back and forth loses nothing.
@@ -112,11 +112,13 @@ export const pictureUrl = (base, id, small = true) => base + "/pictures/" + id +
 
 // Marks what a prompt or picture was made from, to notice when that changes afterwards. A sheet is
 // made from the picture in use too.
-export function basis(film, row, want) {
+export function mark(text) { // FNV-1a over code points; the server computes the same
   let hash = 2166136261;
-  for (const letter of JSON.stringify([row.age || "", row.look, film ? film.style : "", want === "sheet" ? row.picture : ""])) hash = Math.imul(hash ^ letter.codePointAt(0), 16777619) >>> 0;
+  for (const letter of text) hash = Math.imul(hash ^ letter.codePointAt(0), 16777619) >>> 0;
   return hash.toString(16);
 }
+
+export const basis = (film, row, want) => mark(JSON.stringify([row.age || "", row.look, film ? film.style : "", want === "sheet" ? row.picture : ""]));
 
 // How the next picture is made: "main" from the description, "fit" from someone in My characters who
 // is in this film, or "face" when only the face of someone in My characters is used.

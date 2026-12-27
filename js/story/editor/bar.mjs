@@ -1,12 +1,15 @@
 // The top bar with the next step, the message strip, and the steps line under the timeline.
 import { $, ask, button, el, iconButton, notice, show } from "./dom.mjs";
-import { S, canUndo, draw, edit, takeOver, undoLast } from "./store.mjs";
-import { hasPrompt, missing } from "./film.mjs";
+import { S, canUndo, draw, edit, select, takeOver, undoLast } from "./store.mjs";
+import { hasPrompt, missing, timeline } from "./film.mjs";
+import { T, approvedCount, approvedTake, clipStep, sceneSpecs } from "./takes.mjs";
+import { waitingHere } from "./work.mjs";
 import { busy, enqueue, missingJobs, statusLine, stopAll } from "./make.mjs";
 import { openSetup } from "./setup.mjs";
 import { W } from "./workflows.mjs";
 import { enterFull, leaveFull } from "./full.mjs";
 import { startGuide } from "./guide.mjs";
+import { setPlaying } from "./player.mjs";
 import { host } from "./host.mjs";
 import { setOpen } from "./sections.mjs";
 import { openSettings } from "./settings.mjs";
@@ -34,7 +37,7 @@ export function pictureStep(film, filmId, chosen) {
 function nextPicture() {
   if (S.readOnly || S.work || !S.film.scenes.length) return null;
   const step = pictureStep(S.film, S.id, W.chosen);
-  if (!step) return nextPrompts();
+  if (!step) return nextPrompts() || nextClips();
   return button(step.label, () => step.jobs ? enqueue(step.jobs) : openSetup(), "go");
 }
 
@@ -51,6 +54,16 @@ function nextPrompts() {
   }, "go");
 }
 
+function nextClips() {
+  const step = T.loaded ? clipStep(S.film, W.chosen) : null;
+  if (!step) return null;
+  const run = { setup: openSetup, scene: () => enqueue(sceneSpecs(S.film, S.id, step.scene)), jump: () => select(step.clip) }[step.action];
+  return button(step.label, run, "go");
+}
+
+// While the selected take waits for a decision, the filled button is under the player.
+const topStep = () => waitingHere() ? el("span", { className: "soft small", textContent: "Approve this take, or make it again" }) : nextStep();
+
 // does: {films()} opens the list of films.
 export function paintBar(does) {
   const bar = $("bar");
@@ -62,7 +75,7 @@ export function paintBar(does) {
     el("div", { className: "row end nowrap" }, button("My characters", () => { openMyCharacters(); }, "bare", { id: "my-characters" }),
       written ? iconButton("undo", "Undo", undoLast, { disabled: !canUndo() }) : null,
       written ? iconButton("guide", "Guide", startGuide) : null, iconButton("settings", "Settings", openSettings),
-      iconButton("full", full, () => { (host.full ? leaveFull : enterFull)(); draw(); }), written ? nextStep() : busy() ? button("Stop", () => stopAll(), "stop") : null));
+      iconButton("full", full, () => { if (S.playing) setPlaying(false); (host.full ? leaveFull : enterFull)(); draw(); }), written ? topStep() : busy() ? button("Stop", () => stopAll(), "stop") : null));
   if (label) Array.from(bar.querySelectorAll("button")).find((node) => (node.getAttribute("aria-label") || node.textContent) === label)?.focus({ preventScroll: true });
 }
 
@@ -84,6 +97,12 @@ export function paintProblem(reload) {
   show(box, parts.length > 0);
 }
 
+function showClips() {
+  const all = timeline(S.film);
+  const found = all.find(({ clip }) => !approvedTake(clip));
+  if (found) select(found.clip.id);
+}
+
 function showPrompts() {
   const clips = S.film.scenes.flatMap((scene) => scene.clips);
   const first = clips.find((clip) => !hasPrompt(clip));
@@ -102,7 +121,10 @@ export function paintSteps() {
   const model = stepsModel(S.film);
   const place = Array.from(box.querySelectorAll("button")).indexOf(document.activeElement);
   const one = (name, { text, done }, go) => el("button", { type: "button", on: { click: go } }, el("b", { textContent: name }), el("span", { className: done ? "fine" : "soft", textContent: text }));
+  const total = timeline(S.film).length;
+  const approved = approvedCount(S.film);
   box.replaceChildren(one("Story", model.story, tab("script")), one("Pictures", model.pictures, tab("library")), one("Prompts", model.prompts, showPrompts),
+    one("Clips", { text: approved + " of " + total, done: total > 0 && approved === total }, showClips),
     el("p", { className: "soft small", attrs: { role: "status", "data-id": "making-line" }, textContent: busy() ? statusLine() : S.work ? S.work.text : statusLine() || "The writer is not busy." }));
   if (place >= 0) box.querySelectorAll("button")[place].focus({ preventScroll: true });
 }

@@ -6,6 +6,7 @@ export const KINDS = [
   ["picture", "New picture", "Makes a portrait, a place or an object from its description.", "It needs a positive prompt and saves an image.", "new pictures"],
   ["edit", "Edit a picture", "Fits someone from My characters into a film, or uses their face.", "It needs an active Load Image node, a prompt and saves an image.", "editing pictures"],
   ["sheet", "Character sheet", "Shows a person from the front and from behind, with a large portrait.", "It needs an active Load Image node, a prompt and saves an image.", "character sheets"],
+  ["video", "Video clip", "Makes the clips, with sound.", "It needs one EasyMedia multi-track editor linked to one EasyMedia project node.", "video"],
 ];
 
 export const W = { chosen: {}, state: {}, problem: "" }; // state[kind]: {busy, notes, problem, error}

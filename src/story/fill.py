@@ -468,36 +468,37 @@ def _only(prompt, class_type, label):
     return found[0]
 
 
-def fill_clip(prompt, seed, project, image_name, segment):
-    """Return (new_prompt, notes) that makes one test clip as a new take."""
-    prompt = _checked_copy(prompt)
-    if not isinstance(project, str) or not _PROJECT_NAME.fullmatch(project):
-        raise FillError("The project name is not valid.")
-    if not isinstance(image_name, str) or not _IMAGE_NAME.fullmatch(image_name):
-        raise FillError("The picture name is not valid.")
-    if type(segment) is not int or segment not in CLIP_PROMPTS:
-        raise FillError("Only clip 1 and clip 2 can be made.")
-
+def _video_nodes(prompt):
+    """The one editor and the one project node of a video workflow, checked to be linked."""
     editor_id = _only(prompt, EDITOR, "MultiTrack Editor")
     project_id = _only(prompt, PROJECT, "MultiTrack Project")
     tracks = _source(prompt, prompt[project_id]["inputs"].get("tracks_info"))
     if tracks is None or editor_id not in _ancestors(prompt, tracks):
         raise FillError("The MultiTrack Editor is not connected to the MultiTrack Project.")
+    return editor_id, project_id
 
+
+def _named(inputs, name):
+    """An input, also when it is a child of a dynamic choice such as "resolution.width"."""
+    return [key for key in inputs if key == name or key.endswith("." + name)]
+
+
+def _run_video(prompt, editor_id, project_id, track_data, project, number, seed):
+    """Put the timeline in, set the project node to make one segment and drop what it does not need."""
     editor = prompt[editor_id]["inputs"]
     for name in _EDITOR_LINKS:
         if _is_link(editor.get(name)):
             del editor[name]
-    editor["track_data"] = json.dumps(_timeline(project, image_name))
+    editor["track_data"] = json.dumps(track_data)
 
     inputs = prompt[project_id]["inputs"]
-    inputs["project_name"] = project
-    inputs["project_save"] = "new"
-    inputs["segment_start_number"] = segment
-    inputs["segment_count"] = 1
-    inputs["seed"] = seed
-    if "1st_pass_only" in inputs:
-        inputs["1st_pass_only"] = False
+    wanted = {"project_name": project, "project_save": "new", "segment_start_number": number,
+              "segment_count": 1, "seed": seed}
+    for name, value in wanted.items():
+        for key in _named(inputs, name) + [name]:
+            inputs[key] = value
+    for key in _named(inputs, "1st_pass_only"):
+        inputs[key] = False
 
     kept = _ancestors(prompt, project_id)
     _set_seeds(prompt, kept - {project_id}, seed)
@@ -508,4 +509,129 @@ def fill_clip(prompt, seed, project, image_name, segment):
         "inputs": {"source": [project_id, 0]},
         "_meta": {"title": "Story Studio output"},
     }
-    return result, [f"Kept {len(kept)} of {len(prompt)} nodes, clip {segment}."]
+    return result, len(kept)
+
+
+def fill_clip(prompt, seed, project, image_name, segment):
+    """Return (new_prompt, notes) that makes one test clip as a new take."""
+    prompt = _checked_copy(prompt)
+    if not isinstance(project, str) or not _PROJECT_NAME.fullmatch(project):
+        raise FillError("The project name is not valid.")
+    if not isinstance(image_name, str) or not _IMAGE_NAME.fullmatch(image_name):
+        raise FillError("The picture name is not valid.")
+    if type(segment) is not int or segment not in CLIP_PROMPTS:
+        raise FillError("Only clip 1 and clip 2 can be made.")
+
+    editor_id, project_id = _video_nodes(prompt)
+    result, kept = _run_video(prompt, editor_id, project_id, _timeline(project, image_name), project, segment, seed)
+    return result, [f"Kept {kept} of {len(prompt)} nodes, clip {segment}."]
+
+
+# ---- the clips of a film ----
+
+NEUTRAL_CLIP = "A quiet, empty room."
+TAIL_FRAMES = 96  # a last "context" segment: EasyMedia only saves a range when one follows
+_ASPECTS = {"wide": ("16:9 (Widescreen)", (16, 9)), "phone": ("9:16 (Portrait Widescreen)", (9, 16)),
+            "square": ("1:1 (Square)", (1, 1))}
+_BY_PIXELS = "width x height (megapixels)"
+
+
+def _scalar(prompt, value, *names):
+    """The number behind an input that may be a link to a node holding it."""
+    seen = set()
+    while True:
+        source = _source(prompt, value)
+        if source is None or source in seen:
+            return value if type(value) in (int, float) and value > 0 else None
+        seen.add(source)
+        inputs = prompt[source]["inputs"]
+        value = next((inputs[n] for n in names + ("value",) if n in inputs), None)
+
+
+def _shape_video(prompt, editor_id, project_id, shape, notes):
+    """Give the editor the film's shape and its own number of pixels. Returns the size in words."""
+    choice, aspect = _ASPECTS[shape]
+    editor = prompt[editor_id]["inputs"]
+    ratios = _named(editor, "aspect_ratio")
+    widths, heights = _named(editor, "width"), _named(editor, "height")
+    if ratios:
+        for key in ratios:
+            editor[key] = choice
+        keys = _named(editor, "megapixels")
+        pixels = _scalar(prompt, editor[keys[0]], "megapixels") if keys else None
+        if pixels is None and keys and isinstance(editor[keys[0]], str):
+            pixels = editor[keys[0]]
+        size = f"mp:{float(pixels):g}" if pixels is not None else "mp:?"
+    elif widths and heights:
+        width = _scalar(prompt, editor[widths[0]], "width")
+        height = _scalar(prompt, editor[heights[0]], "height")
+        area = width * height if width and height else None
+        shaped = _shaped(area, aspect, notes)
+        editor[widths[0]], editor[heights[0]] = shaped["width"], shaped["height"]
+        size = f"{shaped['width']}x{shaped['height']}"
+    else:
+        preset = re.search(r"(\d{2,5})\s*x\s*(\d{2,5})", str(editor.get("resolution", "")))
+        pixels = round(int(preset[1]) * int(preset[2]) / (1024 * 1024), 2) if preset else 1.0
+        if not preset:
+            notes.append("The workflow's video size could not be read, so 1 megapixel is used.")
+        editor.update({"resolution": _BY_PIXELS, "resolution.aspect_ratio": choice,
+                       "resolution.megapixels": pixels})
+        size = f"mp:{pixels:g}"
+    inputs = prompt[project_id]["inputs"]
+    keys = _named(inputs, "upscale_by")
+    upscale = _scalar(prompt, inputs[keys[0]], "upscale_by") if keys else None
+    return f"{shape}|{size}|up:{upscale if upscale is not None else 1:g}"
+
+
+def video_size(prompt, shape):
+    """The size a clip would be made in. Also tells whether this is a usable video workflow."""
+    prompt = _checked_copy(prompt)
+    editor_id, project_id = _video_nodes(prompt)
+    return _shape_video(prompt, editor_id, project_id, shape, [])
+
+
+def _clip_timeline(project, lane, text, images):
+    """The lane's segments and the tail. Only the last of the lane has the prompt and the pictures."""
+    segments, start = [], 0
+    for number, frames in enumerate(list(lane) + [TAIL_FRAMES], 1):
+        made = number == len(lane)
+        segments.append({
+            "id": _stable_id(project, "segment", str(number)),
+            "start_frame": start,
+            "end_frame": start + frames,
+            "color": "var(--multitrack-task-bg)",
+            "content": {
+                "media_type": "none",
+                "task_mode": "ref",
+                "continuity_mode": "shot" if number == 1 else "context",
+                "ref_image_size": "max",
+                "images": [{"id": _stable_id(project, "image", str(number), str(index)), "source_type": "input",
+                            "file_path": name, "file_name": name}
+                           for index, name in enumerate(images)] if made else [],
+                "muted": False,
+                "volume_db": 0,
+                "user_prompt": text if made else NEUTRAL_CLIP,
+            },
+        })
+        start += frames
+    return {
+        "muted": False, "volume_db": 0, "task_markers": [], "task_overview": False,
+        "total_length": start, "frame_rate": 24,
+        "tracks": [{
+            "id": _stable_id(project, "track"), "name": "Task 0", "type": "task", "task_mode": "default",
+            "color": "var(--multitrack-task-bg)", "muted": False, "solo": False, "volume_db": 0,
+            "locked": False, "segments": segments,
+        }],
+    }
+
+
+def fill_video(prompt, seed, project, lane, text, images, shape):
+    """Return (new_prompt, notes, size) that makes the last clip of the lane."""
+    prompt = _checked_copy(prompt)
+    notes = []
+    editor_id, project_id = _video_nodes(prompt)
+    size = _shape_video(prompt, editor_id, project_id, shape, notes)
+    timeline = _clip_timeline(project, lane, text, images)
+    result, kept = _run_video(prompt, editor_id, project_id, timeline, project, len(lane), seed)
+    notes.append(f"Kept {kept} of {len(prompt)} nodes, segment {len(lane)}.")
+    return result, notes, size

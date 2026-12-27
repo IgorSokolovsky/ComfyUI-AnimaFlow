@@ -3,6 +3,9 @@ import { $, button, el, iconButton } from "./dom.mjs";
 import { byId, hasPrompt, hue, pictureUrl, setLength, shots, total, uses, voiceColour } from "./film.mjs";
 import { S, clips, edit, filmUrl, onDraw, select } from "./store.mjs";
 import { landed, seek } from "./player.mjs";
+import { keyOf, stateOf } from "./make.mjs";
+import { bar } from "./makeview.mjs";
+import { approvedTake, chosenTake, clipSpec, warnings } from "./takes.mjs";
 import { address } from "./api.mjs";
 import { host } from "./host.mjs";
 import { localX, scaleOf } from "./geometry.mjs";
@@ -25,12 +28,21 @@ function clipBlock(entry) {
   const dim = S.item && !uses(entry, S.item.kind, S.item.id);
   const place = byId(S.film.places, scene.place);
   const view = place && place.picture ? { "--view": "url(\"" + address(pictureUrl(filmUrl(), place.picture)) + "\")" } : {};
-  const notes = notesOf(clip);
-  const state = notes.length ? " check" : hasPrompt(clip) ? " written" : "";
-  return el("button", { type: "button", className: "clip " + scene.light + state + (dim ? " away" : "") + (view["--view"] ? " pictured" : ""), title: notes.map((note) => note.text).join("\n"),
+  const notes = [...notesOf(clip).map((note) => note.text), ...warnings(entry, chosenTake(clip), S.checks)];
+  const state = stateText(clip);
+  const key = keyOf(clipSpec(S.id, entry));
+  const job = stateOf(key);
+  return el("button", { type: "button", className: "clip " + scene.light + " " + state.name + (notes.length ? " warned" : "") + (dim ? " away" : "") + (view["--view"] ? " pictured" : ""), title: notes.join("\n"),
     style: { left: px(entry.at), width: "calc(" + px(clip.seconds) + " - 2px)", "--hue": hue(S.film, scene), ...view },
-    attrs: { "aria-pressed": String(!S.item && clip.id === S.clip), "aria-label": "Scene " + number + ", clip " + (index + 1) + ": " + clip.what + (notes.length ? ". Has a warning" : hasPrompt(clip) ? ". Prompt written" : ""), "data-clip": clip.id },
-    on: { click: () => select(clip.id) } }, clip.what, clip.cuts.map((cut) => el("i", { className: "cut", style: { left: px(cut.at) } })));
+    attrs: { "aria-pressed": String(!S.item && clip.id === S.clip), "aria-label": "Scene " + number + ", clip " + (index + 1) + ": " + clip.what + (state.label ? ". " + state.label : "") + (notes.length ? ". Has a warning" : ""), "data-clip": clip.id },
+    on: { click: () => select(clip.id) } }, job ? null : clip.what, clip.cuts.map((cut) => el("i", { className: "cut", style: { left: px(cut.at) } })),
+  job ? [bar(key, job), el("span", { className: "queued", textContent: job.waiting ? "Queued" : "Making" })] : null);
+}
+
+function stateText(clip) {
+  if (approvedTake(clip)) return { name: "approved", label: "Approved" };
+  if (chosenTake(clip)) return { name: "made", label: "Made" };
+  return hasPrompt(clip) ? { name: "written", label: "Prompt written" } : { name: "sketch", label: "" };
 }
 
 const notesOf = (clip) => (S.checks[clip.id] || { notes: [] }).notes;
@@ -117,7 +129,7 @@ function scrub(event) {
 
 function summary(all) {
   const written = all.filter(({ clip }) => hasPrompt(clip)).length;
-  const look = all.filter(({ clip }) => notesOf(clip).length).length;
+  const look = all.filter((entry) => notesOf(entry.clip).length || warnings(entry, chosenTake(entry.clip), S.checks).length).length;
   return all.length + (all.length === 1 ? " clip" : " clips") + (written ? ", " + (written === all.length ? "all" : written) + " with a prompt" : ", all sketches") + (look ? ", " + look + " to check" : "");
 }
 
@@ -146,7 +158,7 @@ function paint() {
     el("div", { className: "lane speech" }, all.map(speechBlock)),
     el("div", { className: "lane music" }, S.film.music ? el("div", { className: "tune", textContent: S.film.music, title: S.film.music, style: { width: px(total(all)) } }) : null), head));
   box.replaceChildren(
-    el("div", { className: "timebar" }, el("div", { className: "legend soft small" }, [["plan", "Sketch"], ["written", "Prompt written"], ["check", "Has a warning"]].map(([name, text]) => el("span", {}, el("i", { className: name }), text))),
+    el("div", { className: "timebar" }, el("div", { className: "legend soft small" }, [["plan", "Sketch"], ["written", "Prompt written"], ["made", "Made"], ["approved", "Approved"], ["warned", "Has a warning"]].map(([name, text]) => el("span", {}, el("i", { className: name }), text))),
       el("span", { className: "soft small", textContent: summary(all) }),
       el("div", { className: "row" }, button("Fit", () => zoom("fit"), "bare small"), iconButton("minus", "Zoom out", () => zoom(0.74)), iconButton("plus", "Zoom in", () => zoom(1.35)))),
     el("div", { className: "names" }, el("div", { className: "scenes" }), el("div", { className: "pictures", textContent: "Clips" }), el("div", { className: "speech", textContent: "Speech" }), el("div", { className: "music", textContent: "Music" })), reel);

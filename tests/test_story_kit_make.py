@@ -43,7 +43,7 @@ class WorkflowCase(ServerCase):
 
 class Storage(WorkflowCase):
     def test_save_replace_read_delete(self):
-        self.assertEqual(self.listing(), {"workflows": {"picture": None, "edit": None, "sheet": None}, "problem": ""})
+        self.assertEqual(self.listing(), {"workflows": {"picture": None, "edit": None, "sheet": None, "video": None}, "problem": ""})
         status, answer, _ = self.choose("picture")
         self.assertEqual((status, answer["problem"]), (200, ""), answer)
         self.assertTrue(answer["notes"])
@@ -63,7 +63,7 @@ class Storage(WorkflowCase):
         self.assertIsNone(answer["workflows"]["picture"])
         self.assertEqual(answer["workflows"]["edit"]["source"], "stored")
         self.assertEqual(self.request("DELETE", "/api/workflows/picture")[0], 200)
-        self.assertEqual(self.choose("video", graph=z_image())[0], 404)
+        self.assertEqual(self.choose("sound", graph=z_image())[0], 404)
 
     def test_a_damaged_file_is_reported_and_left(self):
         for junk in (b"{oops", b"[]", b'{"schema_version":1,"workflows":5}',
@@ -451,7 +451,7 @@ class Access(MakeCase):
     def test_only_make_turns_text_into_a_run_and_it_asks_the_gate(self):
         new = [(method, pattern.pattern) for method, pattern, handler in routes.ROUTES
                if method in ("POST", "PUT") and ("make" in pattern.pattern or "workflows" in pattern.pattern)]
-        self.assertEqual(len(new), 2)
+        self.assertEqual(len(new), 3)  # clips/make is covered in test_story_kit_clips.py
         film = self.film()
         gate = self.context.assistant.copy
         with mock.patch.object(self.context.assistant, "copy", wraps=gate) as asked:

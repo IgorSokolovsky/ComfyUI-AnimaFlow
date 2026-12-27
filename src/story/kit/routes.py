@@ -2,7 +2,7 @@
 import re
 import time
 
-from . import gallery, make
+from . import clips, gallery, make
 from .errors import AppError
 from .film import clean_person
 from .library import is_minor
@@ -217,14 +217,28 @@ def make_picture(context, match, body):
     return make.make(context, body)
 
 
+# ---- clips and their takes ----
+
+def list_takes(context, match, body):
+    return clips.listing(context, match["id"])
+
+
+def make_clip(context, match, body):
+    return clips.make_clip(context, match["id"], body)
+
+
+def collect_take(context, match, body):
+    return clips.collect(context, match["id"], _need(body, "run"))
+
+
 TAKES_A_FILE = (upload_picture,)
-TAKES_A_WORKFLOW = (save_workflow, make_picture)
+TAKES_A_WORKFLOW = (save_workflow, make_picture, make_clip)
 
 
 _P = r"/api/projects/(?P<id>[0-9a-f]{16})"
 _C = r"/api/characters/(?P<id>[0-9a-f]{16})"
 _F = r"/api/(?P<owner>projects|characters)/(?P<id>[0-9a-f]{16})/pictures"
-_W = r"/api/workflows/(?P<job>picture|edit|sheet)"
+_W = r"/api/workflows/(?P<job>picture|edit|sheet|video)"
 ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in (
     ("GET", r"/api/settings", get_settings),
     ("PUT", r"/api/settings", put_settings),
@@ -255,6 +269,9 @@ ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in
     ("DELETE", _W, delete_workflow),
     ("GET", _W + r"/prompt", workflow_prompt),
     ("POST", r"/api/make", make_picture),
+    ("GET", _P + r"/takes", list_takes),
+    ("POST", _P + r"/clips/make", make_clip),
+    ("POST", _P + r"/takes/collect", collect_take),
     ("GET", r"/api/gallery/page/(?P<page>[0-9]{1,4})", list_gallery),
     ("GET", r"/api/gallery/(?P<picture>[0-9a-f]{2,8000})(?P<small>/small)?", gallery_file),
 )]

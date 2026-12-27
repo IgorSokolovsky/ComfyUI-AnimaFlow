@@ -60,3 +60,19 @@ def h3_image():
         "11": node("VAEDecode", samples=["10", 0], vae=["3", 0]),
         "12": node("PreviewImage", images=["11", 0]),
     }
+
+
+def video(**resolution):
+    """An EasyMedia video workflow: one editor, one project and a node that only combines the result."""
+    if not resolution:
+        resolution = {"resolution": "width x height (megapixels)", "resolution.aspect_ratio": "9:16 (Portrait Widescreen)",
+                      "resolution.megapixels": 1}
+    return {
+        "1": node("easy modelLoaderPack", vae_name="vae.safetensors"),
+        "2": node("easy multiTrackEditor", format="MiniMax", track_data="{}", **resolution),
+        "3": node("easy multitrackProject", tracks_info=["2", 0], model_loader=["1", 0], project_name="Mine",
+                  project_save="override", segment_start_number=1, segment_count=-1, seed=1, upscale_by=1.25,
+                  sampling_mode="single", **{"1st_pass_only": True}),
+        "4": node("easy multitrackProjectVideoCombine", project_name=["3", 0]),
+        "5": node("SaveVideo", video=["4", 0]),
+    }

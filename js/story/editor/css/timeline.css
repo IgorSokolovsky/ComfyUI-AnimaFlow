@@ -5,7 +5,10 @@
 .wtn-studio .legend { display: flex; gap: 18px; white-space: nowrap; }
 .wtn-studio .legend i { display: inline-block; width: 14px; height: 4px; margin-right: 7px; vertical-align: 3px; background: var(--dim); }
 .wtn-studio .legend i.plan { background: repeating-linear-gradient(90deg, #93a0b1 0 4px, #0e1116 4px 8px); }
-.wtn-studio .legend i.check { background: var(--warn); }
+.wtn-studio .legend i.written { background: var(--dim); }
+.wtn-studio .legend i.made { background: var(--warn); }
+.wtn-studio .legend i.approved { background: var(--ok); }
+.wtn-studio .legend i.warned { width: 8px; height: 8px; border-radius: 50%; vertical-align: 0; background: var(--warn); }
 .wtn-studio .names { font-size: 12.5px; color: var(--dim); }
 .wtn-studio .names div { padding-left: 16px; display: flex; align-items: center; margin-bottom: 4px; }
 .wtn-studio .reel { overflow-x: auto; overflow-y: hidden; position: relative; min-width: 0; }
@@ -27,7 +30,11 @@
 .wtn-studio .clip::after { content: ""; position: absolute; inset: auto 0 0; height: 4px; background: repeating-linear-gradient(90deg, #93a0b1 0 4px, #0e1116 4px 8px); }
 .wtn-studio .clip.unwritten::after { display: none; }
 .wtn-studio .clip.written::after { background: var(--dim); }
-.wtn-studio .clip.check::after { background: var(--warn); }
+.wtn-studio .clip.made::after { background: var(--warn); }
+.wtn-studio .clip.approved::after { background: var(--ok); }
+.wtn-studio .clip.warned::before { content: "!"; position: absolute; top: 3px; right: 4px; width: 15px; height: 15px; border-radius: 50%; background: var(--warn); color: #10161c; font-size: 12px; font-weight: 700; line-height: 15px; text-align: center; z-index: 1; }
+.wtn-studio .clip .bar-track { position: absolute; inset: auto 0 4px; }
+.wtn-studio .clip .queued { position: absolute; top: 4px; left: 6px; padding: 1px 6px; border-radius: 4px; background: rgba(8, 11, 15, .8); font-size: 12px; }
 .wtn-studio .clip .cut { position: absolute; top: 0; bottom: 0; width: 2px; background: rgba(0, 0, 0, .55); }
 .wtn-studio .away { opacity: .3; }
 .wtn-studio .say { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--who) 20%, var(--panel)); color: color-mix(in srgb, var(--who) 80%, #fff); border-radius: 5px; padding: 0 7px; font-size: 12px; line-height: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

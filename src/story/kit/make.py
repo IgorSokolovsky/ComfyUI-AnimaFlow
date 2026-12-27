@@ -1,7 +1,7 @@
 """One-click pictures: Rule 1 first, then the user's own workflow is filled and handed to the page."""
 import re
 
-from ..fill import IMAGE_JOBS, FillError, fill_job
+from ..fill import IMAGE_JOBS, FillError, fill_job, fill_video
 from ..prompts import PICTURE_PROMPT
 from .errors import AppError
 from .film import clean_film, clean_person
@@ -62,9 +62,10 @@ def shows_child(prompt):
     return any(terms.MINOR.search(form) for form in forms)
 
 
-def _filled(prompt, job, text, seed, size, image_name, prefix):
+def filling(function, *args):
+    """Run a filler; what it cannot use is the user's workflow."""
     try:
-        return fill_job(prompt, job, text, seed, size, image_name, prefix)
+        return function(*args)
     except FillError as error:
         raise AppError(str(error), 400, "bad_workflow")
 
@@ -79,7 +80,10 @@ def save_workflow(context, job, body):
     name = name.strip().encode("utf-8", "replace").decode("utf-8")
     path = clean_path(body.get("path")) if source == "saved" else ""
     context.refuse_key({"name": name, "path": path, "prompt": prompt if source == "stored" else None})
-    notes = _filled(prompt, job, PICTURE_PROMPT, 1, _TRIAL_SIZE[job], "trial.png", "StoryStudio/trial")[1]
+    if job == "video":
+        notes = filling(fill_video, prompt, 1, "story-trial", [124], PICTURE_PROMPT, [], "wide")[1]
+    else:
+        notes = filling(fill_job, prompt, job, PICTURE_PROMPT, 1, _TRIAL_SIZE[job], "trial.png", "StoryStudio/trial")[1]
     context.workflows.save(job, source, name, path, prompt)
     return dict(context.workflows.listing(), notes=notes)
 
@@ -127,15 +131,20 @@ def _picture_path(context, image, owner, owner_id, row):
     return context.pictures.path(folder, image["picture"])
 
 
-def _check_reference(context, path, row, film):
-    """Rule 1: an edit or sheet of an adult never starts from a picture of someone under 18."""
+def shows_minor(context, path, row, film):
+    """Whether there is evidence that this picture of the row shows someone who is or may be under 18."""
     picture_id = path.stem
     others = [other for other in (film["characters"] if film else []) if other is not row]
-    if (any(shows_child(entry["prompt"]) for entry in row["pictures"] if entry["id"] == picture_id)
+    return (any(shows_child(entry["prompt"]) for entry in row["pictures"] if entry["id"] == picture_id)
             or any(is_minor(other) and any(entry["id"] == picture_id for entry in other["pictures"])
                    for other in others)
-            or context.pictures.is_marked(path)):
-        raise AppError(_MINOR_PICTURE, 400, "minor_picture")
+            or context.pictures.is_marked(path))
+
+
+def check_reference(context, path, row, film, message=_MINOR_PICTURE):
+    """Rule 1: an edit or sheet of an adult never starts from a picture of someone under 18."""
+    if shows_minor(context, path, row, film):
+        raise AppError(message, 400, "minor_picture")
 
 
 def make(context, body):
@@ -181,10 +190,10 @@ def make(context, body):
     if job in IMAGE_JOBS:
         path = _picture_path(context, body.get("image"), owner, owner_id, row)
         if not is_minor(person):
-            _check_reference(context, path, row, film)
+            check_reference(context, path, row, film)
         image_name = context.pictures.input_name(path, name)
     prefix = "StoryStudio/%s/%s-%s" % (_slug(title), _slug(name), want)
-    filled, notes = _filled(prompt, job, checked["text"], seed, size, image_name, prefix)
+    filled, notes = filling(fill_job, prompt, job, checked["text"], seed, size, image_name, prefix)
     if path:  # copied last, so a refused or failed run leaves nothing in ComfyUI's input folder
         context.pictures.send(path, context.settings.values()["input_dir"], name)
     return {"prompt": filled, "notes": notes, "job": job}

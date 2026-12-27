@@ -1,4 +1,4 @@
-"""What the routes work with: settings, films, characters, pictures, workflows, the writer and its jobs."""
+"""What the routes work with: settings, films, characters, pictures, workflows, takes, the writer and its jobs."""
 import json
 
 from .assistant import Assistant
@@ -7,6 +7,7 @@ from .jobs import Jobs
 from .library import Library
 from .pictures import Pictures, Small
 from .projects import Projects
+from .takes import Takes
 from .workflows import Workflows
 from .writer import Writer
 
@@ -19,6 +20,7 @@ class Context:
         self.projects = Projects(data_dir)
         self.library = Library(data_dir)
         self.workflows = Workflows(data_dir)
+        self.takes = Takes()
         self.pictures = Pictures()
         self.small = Small()
         self.assistant = Assistant(settings, openrouter)

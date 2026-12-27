@@ -185,7 +185,10 @@ def clean_clip(row, seen, people, things):
     if objects is None:
         objects = [key for key, name in things.items()
                    if name.strip() and re.search(r"(?<!\w)%s(?!\w)" % re.escape(name.strip()), shot["what"], re.I)]
-    return dict({"id": _identity(row, seen)}, **shot, who=clean_ids(row.get("who"), people, "The people"),
+    approved = row.get("approved") or ""
+    if approved and (not isinstance(approved, str) or not _PICTURE_ID.fullmatch(approved)):
+        raise AppError("The approved take of a clip is not valid.")
+    return dict({"id": _identity(row, seen)}, approved=approved, **shot, who=clean_ids(row.get("who"), people, "The people"),
                 objects=clean_ids(objects, things, "The objects"), seconds=seconds,
                 cuts=clean_cuts(row, seconds, people), continues=row.get("continues") is True,
                 end=text(row.get("end"), "How a clip ends", 4000), prompt=clean_video_prompt(row.get("prompt")))

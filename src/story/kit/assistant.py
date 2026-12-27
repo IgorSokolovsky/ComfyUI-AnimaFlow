@@ -80,9 +80,10 @@ class Assistant:
         return {"blocked": {"reason": verdict.reason, "step": verdict.step, "passages": verdict.passages,
                             "model": self._check_model() if verdict.step == "llm" else ""}}
 
-    def copy(self, raw_film, text, raw_person=None, clip_id=None):
+    def copy(self, raw_film, text, raw_person=None, clip_id=None, also_shown=()):
         """Check text again before the page puts it on the clipboard. My characters have no film, so
-        there the person is given instead. clip_id: the text is that clip's video prompt."""
+        there the person is given instead. clip_id: the text is that clip's video prompt. also_shown: more
+        {name, age} the text is judged with, which can only make the check stricter."""
         person = clean_person(raw_person) if isinstance(raw_person, dict) else None  # who the picture shows
         if raw_film is None and person:
             people_in_it, known = [person], _filled(person_passages(person, "Character"))
@@ -97,4 +98,6 @@ class Assistant:
         pictured = [person] if person else []
         if clip_id is not None:
             pictured = shown_people(film if raw_film is not None else {"characters": [], "scenes": []}, clip_id, text)
-        return self.gate(people_in_it, [Passage("Text to copy", text)], known, pictured=pictured) or {"text": text}
+        extra = list(also_shown)
+        return self.gate(people_in_it + extra, [Passage("Text to copy", text)], known,
+                         pictured=pictured + extra) or {"text": text}

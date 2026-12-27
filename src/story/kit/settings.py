@@ -61,6 +61,10 @@ class Settings:
         values["check_model"] = values["check_model"] or CHECK_MODEL
         return values
 
+    def comfy_output(self):
+        """Where ComfyUI itself writes and serves files from."""
+        return self._folder_defaults["output_dir"] or self.values()["output_dir"]
+
     def public(self):
         try:
             values, problem = self.values(), ""

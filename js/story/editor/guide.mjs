@@ -7,12 +7,13 @@ import { S } from "./store.mjs";
 
 const TOUR = [
   ["bar", "Welcome to your film", "The teal button on the right shows the next step whenever there is one, such as making all missing pictures with one click. Your work is saved by itself, and the film's name opens your other films."],
-  ["stage", "Watch your film", "It plays here as a sketch: each clip shows what happens, with the dialogue as subtitles.", "Close this guide any time and press Play."],
+  ["stage", "Watch your film", "Clips with a take play their video here, the others a sketch of what happens, with the dialogue as subtitles.", "Close this guide any time and press Play."],
+  ["work", "Takes of the selected clip", "Make the clip, watch each take and approve the one you like. A clip that carries on starts from the approved take of the clip before."],
   ["ask", "Tell the writer what to change", "Write it in your own words, for example “let them argue”. Undo takes any change back."],
-  ["left", "Script, cast and places", "Click a line to go to that moment. Cast & places holds everyone and everything in the film. Setup holds your picture workflows."],
+  ["left", "Script, cast and places", "Click a line to go to that moment. Cast & places holds everyone and everything in the film. Setup holds your picture and video workflows."],
   ["right", "The selected clip", "Shots, pictures, length and the scene, in sections you can fold. Its video prompt is here too, ready to copy into your workflow."],
   ["time", "The timeline", "Every clip in order. Click one to select it, then drag its right edge to change its length. Drag along the scene names to move through the film."],
-  ["steps", "How far you are", "Story, pictures and prompts, each with its count. Click one to go there. On the right is what the writer is doing."],
+  ["steps", "How far you are", "Story, pictures, prompts and approved clips, each with its count. Click one to go there. On the right is what is being made."],
   ["my-characters", "My characters", "Make people once and use them in any film. You can also save someone from a film there."]];
 let step = -1;
 let before = null;
