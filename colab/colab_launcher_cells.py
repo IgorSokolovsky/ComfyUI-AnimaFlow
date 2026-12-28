@@ -1141,12 +1141,13 @@ def _run(cmd, log, cwd=None, extra_env=None):
     # output wouldn't stream. Force line buffering: stdbuf on the command +
     # PYTHONUNBUFFERED for any Python child (pip). Without this only the last
     # chunk appears, long after the step "looks" frozen.
-    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    # Nobody can answer a prompt here: git must fail instead of waiting for a login.
+    env = dict(os.environ, PYTHONUNBUFFERED="1", GIT_TERMINAL_PROMPT="0")
     if extra_env:
         env.update(extra_env)
     if shutil.which("stdbuf"):
         cmd = ["stdbuf", "-oL", "-eL"] + list(cmd)
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     try:
         for line in proc.stdout:
@@ -1358,13 +1359,16 @@ def sync_packs(cfg, log):
             installed += 1
             if not _install_reqs(path, log, force=mode == "force"):
                 failed.append(f"{name} (requirements)")
+    log("▸ checking the Drive hardlink patch")
+    with timed("Drive hardlink patch", log):
+        apply_drive_link_patch(log)
+    _PREWARM_DONE.clear()   # new/updated pack files are cold again
+    timing_summary(log, note="packs")
+    # Last, so that "Done" really means done.
     if failed:
         log(f"✗ Finished with {len(failed)} failure(s): " + ", ".join(failed))
     else:
         log(f"✔ Done · {installed} pack(s) touched requirements.")
-    apply_drive_link_patch(log)
-    _PREWARM_DONE.clear()   # new/updated pack files are cold again
-    timing_summary(log, note="packs")
 
 # ---- Drive hardlink compatibility -------------------------------------------
 # Google Drive's FUSE mount has no hardlinks: os.link() there fails with EPERM
@@ -1405,6 +1409,16 @@ def _pack_py_files(pack_dir):
             if f.endswith(".py"):
                 yield os.path.join(root, f)
 
+def _link_files(pack_dir):
+    """The .py files whose committed version calls os.link(. git answers from its own
+    pack file; opening every file of a pack on Drive took minutes after an update,
+    while the panel still said "Syncing…"."""
+    r = subprocess.run(["git", "-C", pack_dir, "grep", "-l", "-z", "-F", "os.link(", "HEAD", "--", "*.py"],
+                       capture_output=True, text=True)
+    if r.returncode not in (0, 1):      # 1 = no match; anything else: not a usable checkout
+        return list(_pack_py_files(pack_dir))
+    return [os.path.join(pack_dir, name.split(":", 1)[1]) for name in r.stdout.split("\0") if ":" in name]
+
 def _read_text(path):
     try:
         return open(path, encoding="utf-8").read()
@@ -1416,7 +1430,7 @@ def revert_drive_link_patch(pack_dir, log):
     Only touches files carrying OUR marker -- a hand edit is left alone."""
     if not os.path.isdir(os.path.join(pack_dir, ".git")):
         return
-    for path in _pack_py_files(pack_dir):
+    for path in _link_files(pack_dir):
         src = _read_text(path)
         if src is None or _LINK_MARKER not in src:
             continue
@@ -1428,13 +1442,13 @@ def revert_drive_link_patch(pack_dir, log):
 def apply_drive_link_patch(log, packs=None):
     """Rewrite os.link( -> _link_or_copy( in the packs that need it. Idempotent:
     a file already carrying the marker is skipped, so calling this on every launch
-    costs one directory walk and nothing else."""
+    costs one git lookup and nothing else."""
     done = []
     for name in (packs if packs is not None else DRIVE_LINK_PACKS):
         pack_dir = os.path.join(CN_DIR, name)
         if not os.path.isdir(pack_dir):
             continue
-        for path in _pack_py_files(pack_dir):
+        for path in _link_files(pack_dir):
             src = _read_text(path)
             if src is None or "os.link(" not in src or _LINK_MARKER in src:
                 continue
@@ -2457,6 +2471,7 @@ def bg(btn, busy_label, fn, log):
     except Exception as e:
         log(f"✗ {type(e).__name__}: {e}")
     finally:
+        log.flush()              # the last lines may have been held back by the throttle
         btn.description = old
         _unlock_panel()
 

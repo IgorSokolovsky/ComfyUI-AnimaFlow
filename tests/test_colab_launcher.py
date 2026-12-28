@@ -820,6 +820,68 @@ def a_failed_pull_is_reported_and_never_called_up_to_date():
     assert not any(w in c for c in e.commands for w in ("reset", "checkout", "stash", "clean"))
 
 
+def _git(path, *args):
+    subprocess.run(["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t"] + list(args),
+                   check=True, capture_output=True)
+
+
+def _linking_pack(e):
+    """ComfyUI-Easy-Media with one file that hardlinks and many that do not."""
+    pack = e.drive_dir / "custom_nodes" / "ComfyUI-Easy-Media"
+    (pack / "utils").mkdir(parents=True)
+    (pack / "utils" / "h3 save.py").write_text("import os\nos.link(a, b)\n")
+    for i in range(20):
+        (pack / f"other{i}.py").write_text("x = 1\n")
+    _git(pack, "init", "-q")
+    _git(pack, "add", "-A")
+    _git(pack, "commit", "-qm", "one")
+    return pack
+
+
+@test
+def sync_only_opens_the_files_that_need_the_drive_patch_and_says_done_last():
+    e = Env()
+    pack = _linking_pack(e)
+    opened, read = [], e["_read_text"]
+    e["_read_text"] = lambda path: (opened.append(os.path.basename(path)), read(path))[1]
+    cfg = {"settings": {"packs_update_mode": "pull"},
+           "node_packs": [{"name": "ComfyUI-Easy-Media", "url": "u", "enabled": True}]}
+    target = pack / "utils" / "h3 save.py"
+
+    e["sync_packs"](cfg, e.log)
+    assert "_link_or_copy(a, b)" in target.read_text() and set(opened) == {"h3 save.py"}, opened
+    assert e.log[-1].startswith("✔ Done"), e.log.text
+
+    # The next sync restores the file before the pull, so git does not refuse, and patches it again.
+    seen = []
+    e.run_hook = lambda cmd, log: seen.append(target.read_text()) if "pull" in cmd else 0
+    e["sync_packs"](cfg, e.log)
+    assert seen == ["import os\nos.link(a, b)\n"]
+    assert target.read_text().count("def _link_or_copy") == 1
+
+
+@test
+def the_drive_patch_still_works_without_a_git_checkout():
+    e = Env()
+    pack = e.drive_dir / "custom_nodes" / "ComfyUI-Easy-Media"
+    pack.mkdir()
+    (pack / "a.py").write_text("import os\nos.link(a, b)\n")
+    e["apply_drive_link_patch"](e.log)
+    assert "_link_or_copy(a, b)" in (pack / "a.py").read_text()
+
+
+@test
+def commands_get_no_keyboard_and_git_never_asks_for_a_login():
+    log = Log()
+    ns = {"__name__": "real_run", "os": os, "shutil": shutil, "subprocess": subprocess}
+    source = SRC.read_text(encoding="utf-8")
+    start = source.index("def _run(cmd, log, cwd=None, extra_env=None):")
+    exec(source[start:source.index("def _git_head(", start)], ns)
+    code = "import os, sys; print(repr(sys.stdin.read()), os.environ['GIT_TERMINAL_PROMPT'])"
+    assert ns["_run"]([sys.executable, "-c", code], log) == 0
+    assert "'' 0" in log.text, log.text
+
+
 # ---- 11: ready messages -----------------------------------------------------
 @test
 def environment_ready_needs_every_step():
