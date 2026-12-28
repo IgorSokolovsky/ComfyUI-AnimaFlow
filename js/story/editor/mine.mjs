@@ -1,9 +1,9 @@
 // My characters: a window like the editor. People on the left, the picture in the middle, details on the right.
 import { api } from "./api.mjs";
-import { ask, button, dialog, el, field, image } from "./dom.mjs";
+import { ask, button, dialog, el, field, iconButton, image } from "./dom.mjs";
 import { pictureUrl } from "./film.mjs";
 import { listCharacters, personUrl, shared } from "./library.mjs";
-import { library, watchers } from "./make.mjs";
+import { library, stopPerson, watchers } from "./make.mjs";
 import { describe } from "./people.mjs";
 import { pictureStage } from "./pictures.mjs";
 
@@ -40,10 +40,11 @@ export async function openMyCharacters() {
   const settle = () => { if (timer) save(open); };
 
   function paintList() {
-    left.replaceChildren(button("New character", () => show(null), "", { disabled: !open }), people.length ? el("ul", {}, people.map((person) => el("li", {},
+    left.replaceChildren(...[button("New character", () => show(null), "", { disabled: !open }), people.length ? el("ul", {}, people.map((person) => el("li", { className: "entry" },
       el("button", { type: "button", className: "thing", disabled: Boolean(person.problem), attrs: { "aria-pressed": String(person === open) }, on: { click: () => { if (person !== open) show(person); } } },
         person.picture ? image(pictureUrl(personUrl(person.id), person.picture), "", "face") : el("i", { className: "face", textContent: (person.name.trim()[0] || "?").toUpperCase(), attrs: { "aria-hidden": "true" } }),
-        el("span", {}, el("b", { textContent: person.problem ? "Damaged file" : person.name + (person.age.trim() ? ", " + person.age : "") }), el("small", { className: "soft", textContent: person.problem || person.look })))))) : null);
+        el("span", {}, el("b", { textContent: person.problem ? "Damaged file" : person.name + (person.age.trim() ? ", " + person.age : "") }), el("small", { className: "soft", textContent: person.problem || person.look }))),
+      iconButton("trash", "Delete " + (person.problem ? "damaged file" : person.name), () => remove(person))))) : null].filter(Boolean));
   }
 
   function turn(next) {
@@ -85,7 +86,7 @@ export async function openMyCharacters() {
       field("Age", input("age", "input", { maxLength: 40, inputMode: "numeric", className: "short" }), el("p", { className: "note soft", textContent: person.minor ? "Counts as under 18 in every film." : "A missing or unclear age counts as under 18." })),
       field("Look", input("look", "textarea", { maxLength: 4000 })), field("Voice", input("voice", "textarea", { maxLength: 1000 }))),
     el("div", { className: "group" }, el("p", { className: "soft small", textContent: "Films that already use this character keep their own copy, so changes here do not touch them." }),
-      button("Delete character", () => remove(person), "bare")));
+      button("Delete character", () => remove(person), "stop")));
   }
 
   function show(person) {
@@ -120,14 +121,21 @@ export async function openMyCharacters() {
   }
 
   async function remove(person) {
-    if (!await ask("Delete " + person.name + "? Films that already use this character keep their own copy.", "Delete character")) return;
-    clearTimeout(timer);
-    timer = null;
+    const question = person.problem ? "Delete this damaged character file?" : "Delete " + person.name + "? Films that already use this character keep their own copy.";
+    if (!await ask(question, "Delete character") || !people.includes(person)) return;
+    stopPerson(person.id);
+    // Typing for someone else stays as it is.
+    if (person === open) settle();
     await saving;
     try {
       await api("DELETE", personUrl(person.id));
       people = people.filter((other) => other !== person);
-      show(people.find((other) => !other.problem) || null);
+      if (person === open) {
+        clearTimeout(timer);
+        timer = null;
+        show(people.find((other) => !other.problem) || null);
+      } else paintList();
+      if (box.isConnected && !box.contains(document.activeElement)) box.focus({ preventScroll: true });
     } catch (error) {
       say(error.message, true);
     }

@@ -1,5 +1,6 @@
 /* Windows for temporary steps, and the guide. */
 .wtn-studio.dlg { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 13px; margin: auto; padding: 24px; width: min(760px, 94vw); max-height: 92vh; overflow: auto; box-shadow: 0 10px 28px rgba(0, 0, 0, .55); }
+.wtn-studio.dlg:focus-visible { outline: none; }
 .wtn-studio.dlg::backdrop { background: rgba(4, 6, 9, .66); }
 .wtn-studio.dlg > * + * { margin-top: 18px; }
 .wtn-studio.dlg.large { width: min(820px, 94vw); }
@@ -48,6 +49,11 @@
 .wtn-studio.studio .thing:hover, .wtn-studio.studio .thing[aria-pressed=true] { background: var(--panel-2); }
 .wtn-studio.studio .thing:disabled { cursor: default; opacity: .6; }
 .wtn-studio.studio .thing > span { min-width: 0; }
+.wtn-studio.studio li.entry { display: flex; align-items: center; gap: 4px; }
+.wtn-studio.studio li.entry .thing { flex: 1; min-width: 0; }
+.wtn-studio.studio li.entry .icon:hover { color: var(--bad); }
+/* A menu opened inside a dialog is placed by itself, not spaced like the dialog's content. */
+.wtn-studio.dlg > .wtn-sm-overlay { margin: 0; }
 .wtn-studio .face { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; object-fit: cover; object-position: top; background: var(--panel-2); color: var(--dim); font-weight: 600; font-style: normal; }
 .wtn-studio .middle { display: flex; flex-direction: column; gap: 20px; min-height: 0; overflow-y: auto; padding: 20px; background: var(--bg); }
 .wtn-studio .middle > .seg { align-self: center; flex: none; width: min(320px, 100%); }

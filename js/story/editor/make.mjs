@@ -140,16 +140,35 @@ export function stopAll(line = "Stopped.") {
   changed();
 }
 
-// Another film is being opened: its jobs go, the ones for My characters stay.
-export function stopFilm(film) {
+// Takes the matching jobs off the list. True when the running one was among them.
+function dropWhere(match) {
   const [first] = M.jobs;
-  const running = first && first.film === film;
+  const running = Boolean(first && match(first));
   if (running) {
     loop = null;
     drop(first);
   }
-  for (const job of M.jobs) if (job.film === film) job.cancel = true;
-  M.jobs = M.jobs.filter((job) => job.film !== film);
+  for (const job of M.jobs) if (match(job)) job.cancel = true;
+  M.jobs = M.jobs.filter((job) => !match(job));
+  return running;
+}
+
+// Someone is deleted from My characters: their jobs go, the others carry on.
+export function stopPerson(id) {
+  const theirs = (job) => !job.film && job.id === id;
+  for (const key of M.failed.keys()) if (key.startsWith("mine:" + id + ":")) M.failed.delete(key);
+  if (!M.jobs.some(theirs)) return;
+  const running = dropWhere(theirs);
+  if (!M.jobs.length) {
+    loop = null;
+    M.result = "Stopped." + before();
+  } else if (running) pump();
+  changed();
+}
+
+// Another film is being opened: its jobs go, the ones for My characters stay.
+export function stopFilm(film) {
+  const running = dropWhere((job) => job.film === film);
   M.failed.clear();
   M.result = "";
   if (running) pump();

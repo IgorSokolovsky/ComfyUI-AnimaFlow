@@ -2,6 +2,7 @@
 import { address } from "./api.mjs";
 import { dialogHome, dialogs, focusInside, host } from "./host.mjs";
 import { isolate } from "./events.mjs";
+import { menuShown } from "./menu.mjs";
 export const $ = (id) => host.root.querySelector("[data-id=\"" + id + "\"]");
 let fields = 0;
 
@@ -23,6 +24,7 @@ export function button(label, action, className = "", properties = {}) {
 }
 
 const ICONS = {
+  trash: "M5 7H19M10 7V4H14V7M7 7L8 20H16L17 7M10.5 11V16M13.5 11V16",
   undo: "M9 14L4 9L9 4M4 9H14A6 6 0 0 1 14 21H11", close: "M6 6L18 18M18 6L6 18", send: "M12 19V5M6 11L12 5L18 11",
   guide: "M12 21A9 9 0 1 0 12 3A9 9 0 0 0 12 21ZM9.5 9.5A2.5 2.5 0 1 1 12 12.5V14M12 17V17.01",
   settings: "M4 7H13M19 7H20M4 17H5M11 17H20M16 4.5V9.5M8 14.5V19.5", minus: "M6 12H18", full: "M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15", plus: "M6 12H18M12 6V18",
@@ -68,7 +70,7 @@ export function dialog(title, ...content) {
     dialogs.delete(box);
     box.remove();
     // Keys must not fall through to ComfyUI once the window is gone.
-    if (!dialogs.size && !focusInside() && document.activeElement === document.body) host.root.focus({ preventScroll: true });
+    if (!focusInside() && document.activeElement === document.body) ([...dialogs].at(-1) || host.root).focus({ preventScroll: true });
   });
   isolate(box, (event) => host.keys?.(event));
   // A click on the backdrop closes it, but not a drag that started inside a text box.
@@ -77,7 +79,8 @@ export function dialog(title, ...content) {
     const area = box.getBoundingClientRect();
     return event.target === box && (event.clientX < area.left || event.clientX > area.right || event.clientY < area.top || event.clientY > area.bottom);
   };
-  box.addEventListener("pointerdown", (event) => { outside = beyond(event); });
+  // With a menu open, the click outside closes only the menu.
+  box.addEventListener("pointerdown", (event) => { outside = beyond(event) && !menuShown(); });
   box.addEventListener("click", (event) => { if (outside && beyond(event)) box.close(); });
   dialogs.add(box);
   dialogHome().append(box);

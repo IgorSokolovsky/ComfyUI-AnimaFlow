@@ -6,7 +6,7 @@ globalThis.sessionStorage = { getItem: () => "tok", setItem: () => {} };
 
 const { connect } = await import("./api.mjs");
 const { connectComfy } = await import("./runner.mjs");
-const { M, enqueue, hexId, keyOf, library, missingJobs, pickOutput, statusLine, stopAll, stopFilm } = await import("./make.mjs");
+const { M, enqueue, hexId, keyOf, library, missingJobs, pickOutput, statusLine, stopAll, stopFilm, stopPerson } = await import("./make.mjs");
 const { W, resolve } = await import("./workflows.mjs");
 const { S } = await import("./store.mjs");
 const { pictureStep } = await import("./bar.mjs");
@@ -213,6 +213,30 @@ await idle();
 library.view = null;
 assert.equal(held.picture, "new1");
 assert.equal(commits, 1);
+
+// ---- someone deleted from My characters: their running and waiting jobs go, the others carry on ----
+reset();
+holdRuns = true;
+people = [person("Mine", { revision: 1 }), person("Other", { revision: 1 })];
+const mine = (id, sheet) => ({ film: null, kind: "characters", id, name: id, sheet });
+enqueue([mine("Mine", false), mine("Mine", true), mine("Other", false)]);
+await until(() => queued.length === 1, "queued");
+holdRuns = false;
+M.failed.set("mine:Mine:picture", { reason: "old" });
+stopPerson("Mine");
+await idle();
+assert.ok(log.includes("delete r1"));
+assert.deepEqual(made.map((body) => body.person.name), ["Mine", "Other"]);
+assert.equal(answers.added.length, 1);
+assert.equal(M.failed.size, 0);
+assert.deepEqual(M.failures, []);
+reset();
+holdRuns = true;
+enqueue([mine("Mine", false)]);
+await until(() => queued.length === 1, "queued");
+stopPerson("Mine");
+assert.equal(M.jobs.length, 0);
+assert.equal(M.result, "Stopped.");
 
 // ---- a row removed meanwhile ----
 reset();

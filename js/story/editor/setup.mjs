@@ -1,6 +1,6 @@
 // The Setup tab: the picture workflows and ComfyUI's memory.
 import { button, dialog, el } from "./dom.mjs";
-import { closeDialogs } from "./host.mjs";
+import { dialogs, host } from "./host.mjs";
 import { openMenu } from "./menu.mjs";
 import { busy, watchers } from "./make.mjs";
 import { comfy, release } from "./runner.mjs";
@@ -87,19 +87,42 @@ function repaint() {
   for (const fn of watchers) fn();
 }
 
-export function openSetup() {
-  closeDialogs();
-  if (written()) {
+let box = null; // the Setup dialog, while one is open
+
+// The opener may have been drawn again meanwhile, so it is found by its text.
+function refocus(opener) {
+  if (opener?.tagName !== "BUTTON") return;
+  const home = opener.closest("dialog") || host.root;
+  const name = (node) => node.getAttribute("aria-label") || node.textContent;
+  const label = name(opener);
+  return () => {
+    const same = opener.isConnected ? opener : Array.from(home.querySelectorAll("button")).find((node) => name(node) === label);
+    same?.focus({ preventScroll: true });
+  };
+}
+
+export function openSetup(event) {
+  if (box) return;
+  if (!dialogs.size && written()) {
     S.item = null;
     S.tab = "setup";
     return draw();
   }
-  // Without a written film there is no left column to hold it.
+  // Over another window, or without a left column to hold it (no written film yet).
+  const back = refocus(event?.currentTarget || document.activeElement);
   const body = el("div", {}, setupPanel());
-  const box = dialog("Setup", body);
-  const paint = () => body.replaceChildren(setupPanel());
+  const mine = box = dialog("Setup", body);
+  const paint = () => {
+    body.replaceChildren(setupPanel());
+    // Keys must not fall through to ComfyUI when the focused control is replaced.
+    if (document.activeElement === document.body) mine.focus({ preventScroll: true });
+  };
   watchers.add(paint);
-  box.addEventListener("close", () => watchers.delete(paint));
+  mine.addEventListener("close", () => {
+    watchers.delete(paint);
+    box = null;
+    back?.();
+  });
 }
 
 export const watchSetup = () => watchWorkflows(repaint);
